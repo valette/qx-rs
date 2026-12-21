@@ -11,7 +11,7 @@ A fast, standalone **Rust compiler** for Qooxdoo 7.9.4 projects (`compile`, `dep
 | Crate | Purpose |
 | :--- | :--- |
 | `crates/qx-core` | Pure-Rust compiler engine (no Node/N-API deps): library/manifest scanner (`json5`), `oxc` AST env-folding + Qooxdoo rewriter (`rayon` parallel), dependency graph solver, `rolldown` CommonJS/ESM bundler, `imagesize` resource sync, `.po` + CLDR (`quick-xml`) i18n, `MetaDatabase` + native `qxl.apiviewer` generator, boot loader emitter, `oxc_minifier`, and `deploy`. |
-| `crates/qx-cli` | Standalone `qx-cli` binary (`clap` + `notify` watcher). |
+| `crates/qx-cli` | Standalone `qx-rs` binary (`clap` + `notify` watcher). |
 
 Key Rust dependencies: `oxc` (`=0.158.0`), `rolldown` (`=1.3.2`), `rayon`, `indexmap`, `imagesize`, `quick-xml`, `json5`, `notify` (`7`).
 
@@ -24,7 +24,7 @@ cd qx-rs
 cargo build --release --workspace
 ```
 
-The standalone binary is produced at `target/release/qx-cli`.
+The standalone binary is produced at `target/release/qx-rs`.
 
 Run the test suite:
 
@@ -40,19 +40,19 @@ From inside a Qooxdoo project directory (such as `desk-ui/`), `project_dir` defa
 
 ```bash
 # Development source build (uses compile.json's defaultTarget)
-qx-cli compile
+qx-rs compile
 
 # Watch mode (incremental rebuilds on save with 150 ms debounce)
-qx-cli compile --target source --watch
+qx-rs compile --target source --watch
 
 # Production minified build
-qx-cli compile --target build --clean
+qx-rs compile --target build --clean
 
 # Production build + deploy with source maps (replaces `qx deploy --source-maps --clean --out compiled/dist`)
-qx-cli deploy --source-maps --clean --out compiled/dist
+qx-rs deploy --source-maps --clean --out compiled/dist
 
 # Generate compiled/meta/*.json and compiled/meta/db.json only
-qx-cli meta
+qx-rs meta
 ```
 
 ---
@@ -69,7 +69,7 @@ qx-cli meta
 
 ## Supported CLI Options
 
-### `qx-cli compile [project_dir]`
+### `qx-rs compile [project_dir]`
 
 | Option | Short | Default | Description |
 | :--- | :---: | :--- | :--- |
@@ -103,7 +103,7 @@ qx-cli meta
 | `--verbose` | `-v` | `false` | Enable verbose progress logging |
 | `--quiet` | `-q` | `false` | Suppress normal progress output |
 
-### `qx-cli deploy [project_dir] --out <dir>`
+### `qx-rs deploy [project_dir] --out <dir>`
 
 Supports `--out` (`-o`), `--source-maps` (`-m`), `--clean` (`-D`), `--erase` (`-e`), `--config-file` (`-c`), `--output-path-prefix`, `--locale` (`-l`), `--set-env`, `--app-name`, `--app-class`, `--app-theme`, `--app-group`, `--save-source-in-map`, `--source-map-relative-paths`, `--inline-external-scripts`, `--mangle-privates`, `--write-compile-info`, `--write-all-translations`, `--local-fonts`, `--verbose` (`-v`), and `--quiet` (`-q`).
 
