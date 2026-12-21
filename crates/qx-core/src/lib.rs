@@ -1,3 +1,4 @@
+pub mod apiviewer;
 pub mod bundle;
 pub mod class_file;
 pub mod compiler;
@@ -8,6 +9,7 @@ pub mod i18n;
 pub mod jsdoc;
 pub mod library;
 pub mod manifest;
+pub mod meta;
 pub mod minify;
 pub mod resources;
 

@@ -8,6 +8,7 @@ use qx_core::compiler::{compile_project, deploy_project, BuildOptions, DeployOpt
 use qx_core::config::discover_project_libraries;
 use qx_core::db::{Database, DbClassInfo};
 use qx_core::library::{LibrarySymbolTable, SymbolType};
+use qx_core::meta::build_meta_database;
 use qx_core::minify::{minify_js, MinifyOptions};
 use std::collections::BTreeSet;
 use std::fs;
@@ -104,6 +105,11 @@ enum Commands {
         #[arg(short = 'm', long)]
         source_maps: bool,
     },
+    /// Generate compiled/meta/*.json and db.json API metadata natively in Rust
+    Meta {
+        /// Path to the Qooxdoo project directory
+        project_dir: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -144,6 +150,7 @@ fn main() -> ExitCode {
             clean,
             source_maps,
         } => run_deploy(&project_dir, &out, app_name.as_deref(), clean, source_maps),
+        Commands::Meta { project_dir } => run_meta(&project_dir),
     }
 }
 
@@ -682,6 +689,36 @@ fn run_deploy(
         }
         Err(err) => {
             eprintln!("deploy error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_meta(project_dir: &Path) -> ExitCode {
+    let lib_dirs = match discover_project_libraries(project_dir) {
+        Ok(dirs) => dirs,
+        Err(err) => {
+            eprintln!("error discovering libraries: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let symbols = match LibrarySymbolTable::from_library_dirs(&lib_dirs) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("error scanning libraries: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match build_meta_database(project_dir, &symbols) {
+        Ok((_, summary)) => {
+            println!(
+                "Generated meta database: {} classes ({} updated) in {:.2} ms",
+                summary.total_classes, summary.updated_classes, summary.elapsed_ms
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("meta error: {err}");
             ExitCode::FAILURE
         }
     }

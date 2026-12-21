@@ -1,3 +1,4 @@
+use crate::apiviewer::build_apiviewer_data;
 use crate::bundle::{bundle_commonjs, BundleError, BundleRequest};
 use crate::class_file::{
     apply_indirect_load_dependencies, compile_class, default_environment_constants, ClassFileError,
@@ -555,6 +556,28 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
             &all_asset_uris,
             &output_dir,
         );
+
+        if app.class == "qxl.apiviewer.Application" {
+            let api_include: Vec<String> = app_env
+                .get("qxl.apiviewer.include")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let api_exclude: Vec<String> = app_env
+                .get("qxl.apiviewer.exclude")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            build_apiviewer_data(&project_dir, &output_dir, &symbols, &api_include, &api_exclude)?;
+        }
 
         let translations = load_translations(&symbols, &dep_res.required_libraries, &locales);
 
