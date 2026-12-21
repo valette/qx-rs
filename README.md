@@ -12,7 +12,6 @@ A fast, standalone **Rust compiler** for Qooxdoo 7.9.4 projects (`compile`, `dep
 | :--- | :--- |
 | `crates/qx-core` | Pure-Rust compiler engine (no Node/N-API deps): library/manifest scanner (`json5`), `oxc` AST env-folding + Qooxdoo rewriter (`rayon` parallel), dependency graph solver, `rolldown` CommonJS/ESM bundler, `imagesize` resource sync, `.po` + CLDR (`quick-xml`) i18n, `MetaDatabase` + native `qxl.apiviewer` generator, boot loader emitter, `oxc_minifier`, and `deploy`. |
 | `crates/qx-cli` | Standalone `qx-cli` binary (`clap` + `notify` watcher). |
-| `crates/qx-napi` | Optional thin `napi-rs` bridge used during the Stage B hybrid migration (`desk-ui/compile.js`). |
 
 Key Rust dependencies: `oxc` (`=0.158.0`), `rolldown` (`=1.3.2`), `rayon`, `indexmap`, `imagesize`, `quick-xml`, `json5`, `notify` (`7`).
 
