@@ -1,0 +1,379 @@
+use indexmap::IndexMap;
+use rolldown::{
+    Bundler, BundlerOptions, InputItem, IsExternal, OutputFormat, Platform, ResolveOptions,
+};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum BundleError {
+    #[error("failed to create temp entry or output: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("rolldown bundler failed: {0}")]
+    Rolldown(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct BundleRequest {
+    pub project_dir: PathBuf,
+    pub modules: Vec<String>,
+    pub local_modules: IndexMap<String, String>,
+    pub output_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct BundleResult {
+    pub output_path: PathBuf,
+    pub bundled_modules: Vec<String>,
+    pub skipped_modules: Vec<String>,
+    pub bytes_written: usize,
+    pub elapsed_ms: f64,
+}
+
+const NODE_BUILTINS: &[(&str, &str)] = &[
+    ("crypto", "crypto-browserify/index.js"),
+    ("path", "path-browserify/index.js"),
+    ("util", "util/util.js"),
+    ("events", "events/events.js"),
+    ("buffer", "buffer/index.js"),
+    ("process", "process/browser.js"),
+    ("stream", "stream-browserify/index.js"),
+    ("assert", "assert/assert.js"),
+    ("querystring", "querystring-es3/index.js"),
+    ("url", "url/url.js"),
+    ("string_decoder", "string_decoder/lib/string_decoder.js"),
+    ("timers", "timers-browserify/main.js"),
+    ("punycode", "punycode/punycode.js"),
+    ("os", "os-browserify/browser.js"),
+    ("http", "stream-http/index.js"),
+    ("https", "https-browserify/index.js"),
+    ("zlib", "browserify-zlib/lib/index.js"),
+    ("vm", "vm-browserify/index.js"),
+    ("tty", "tty-browserify/index.js"),
+    ("constants", "constants-browserify/constants.json"),
+    ("domain", "domain-browser/source/index.js"),
+];
+
+const UNSUPPORTED_NODE_BUILTINS: &[&str] = &[
+    "fs",
+    "fs/promises",
+    "child_process",
+    "cluster",
+    "dgram",
+    "dns",
+    "http2",
+    "inspector",
+    "module",
+    "net",
+    "perf_hooks",
+    "readline",
+    "repl",
+    "tls",
+    "v8",
+    "worker_threads",
+    "async_hooks",
+    "node:fs",
+    "node:path",
+    "node:crypto",
+    "node:util",
+    "node:events",
+    "node:buffer",
+    "node:process",
+    "node:stream",
+    "node:child_process",
+    "node:os",
+    "node:http",
+    "node:https",
+    "node:url",
+];
+
+fn find_polyfill(project_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let candidates = [
+        project_dir.join("node_modules").join(rel),
+        project_dir
+            .join("node_modules/@qooxdoo/framework/node_modules")
+            .join(rel),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return Some(fs::canonicalize(&c).unwrap_or(c));
+        }
+    }
+    None
+}
+
+fn collect_builtin_aliases(project_dir: &Path) -> IndexMap<String, PathBuf> {
+    let mut map = IndexMap::new();
+    for &(name, rel) in NODE_BUILTINS {
+        if let Some(p) = find_polyfill(project_dir, rel) {
+            map.insert(name.to_string(), p);
+        }
+    }
+    map
+}
+
+fn resolve_module_spec(
+    project_dir: &Path,
+    spec: &str,
+    aliases: &IndexMap<String, PathBuf>,
+) -> Option<String> {
+    if let Some(p) = aliases.get(spec) {
+        return Some(p.to_string_lossy().to_string());
+    }
+    if UNSUPPORTED_NODE_BUILTINS.contains(&spec) || spec.starts_with("node:") {
+        return None;
+    }
+
+    // Handle relative paths (e.g. `./foo.js`)
+    if spec.starts_with('.') {
+        let cand = project_dir.join(spec);
+        if cand.is_file() {
+            let abs = fs::canonicalize(&cand).unwrap_or(cand);
+            return Some(abs.to_string_lossy().to_string());
+        }
+        return None;
+    }
+
+    // Handle parent traversal out of node_modules (e.g. `three/../../source/ext/CTMLoader.js`)
+    if spec.contains("..") {
+        let cand = project_dir.join("node_modules").join(spec);
+        if cand.is_file() {
+            let abs = fs::canonicalize(&cand).unwrap_or(cand);
+            return Some(abs.to_string_lossy().to_string());
+        }
+        return None;
+    }
+
+    // Check direct file / directory / package inside node_modules
+    let nm = project_dir.join("node_modules");
+    let direct = nm.join(spec);
+    if direct.is_file() {
+        return Some(spec.to_string());
+    }
+    for ext in [".js", ".cjs", ".mjs", ".json"] {
+        if nm.join(format!("{spec}{ext}")).is_file() {
+            return Some(spec.to_string());
+        }
+    }
+    if direct.is_dir() && (direct.join("package.json").is_file() || direct.join("index.js").is_file()) {
+        return Some(spec.to_string());
+    }
+
+    // Scoped or subpath inside node_modules
+    if let Some((pkg_dir, subpath)) = split_package_and_subpath(spec) {
+        let pkg_root = nm.join(pkg_dir);
+        if pkg_root.is_dir() {
+            if subpath.is_empty() {
+                return Some(spec.to_string());
+            }
+            let sub = pkg_root.join(subpath);
+            if sub.is_file() || sub.is_dir() {
+                return Some(spec.to_string());
+            }
+            for ext in [".js", ".cjs", ".mjs", ".json"] {
+                if pkg_root.join(format!("{subpath}{ext}")).is_file() {
+                    return Some(spec.to_string());
+                }
+            }
+            // Package `exports` field may map subpaths (e.g. `foo/bar`).
+            if pkg_root.join("package.json").is_file() {
+                if let Ok(pkg_txt) = fs::read_to_string(pkg_root.join("package.json"))
+                    && let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&pkg_txt)
+                    && pkg_json
+                        .get("exports")
+                        .and_then(|e| e.as_object())
+                        .is_some_and(|exp| exp.contains_key(&format!("./{subpath}")))
+                {
+                    return Some(spec.to_string());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn split_package_and_subpath(spec: &str) -> Option<(&str, &str)> {
+    if spec.starts_with('@') {
+        let mut iter = spec.match_indices('/');
+        let _first = iter.next()?;
+        if let Some((second_slash, _)) = iter.next() {
+            Some((&spec[..second_slash], &spec[second_slash + 1..]))
+        } else {
+            Some((spec, ""))
+        }
+    } else if let Some(slash) = spec.find('/') {
+        Some((&spec[..slash], &spec[slash + 1..]))
+    } else {
+        Some((spec, ""))
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError> {
+    let start = Instant::now();
+    let project_dir = fs::canonicalize(&req.project_dir).unwrap_or_else(|_| req.project_dir.clone());
+    let aliases = collect_builtin_aliases(&project_dir);
+
+    let mut bundled_modules = Vec::new();
+    let mut skipped_modules = Vec::new();
+    let mut seen = HashSet::new();
+    let mut registry_lines = Vec::new();
+
+    for spec in &req.modules {
+        if !seen.insert(spec.clone()) {
+            continue;
+        }
+        if req.local_modules.contains_key(spec) {
+            continue;
+        }
+        match resolve_module_spec(&project_dir, spec, &aliases) {
+            Some(target) => {
+                let key_json = serde_json::to_string(spec).unwrap_or_else(|_| "\"\"".to_string());
+                let target_json =
+                    serde_json::to_string(&target).unwrap_or_else(|_| "\"\"".to_string());
+                registry_lines.push(format!(
+                    "  __qxModules[{key_json}] = function () {{ return require({target_json}); }};"
+                ));
+                bundled_modules.push(spec.clone());
+            }
+            None => skipped_modules.push(spec.clone()),
+        }
+    }
+
+    for (expose_name, rel_path) in &req.local_modules {
+        let abs = project_dir.join(rel_path);
+        if abs.is_file() {
+            let abs = fs::canonicalize(&abs).unwrap_or(abs);
+            let key_json =
+                serde_json::to_string(expose_name).unwrap_or_else(|_| "\"\"".to_string());
+            let target_json = serde_json::to_string(&abs.to_string_lossy().to_string())
+                .unwrap_or_else(|_| "\"\"".to_string());
+            registry_lines.push(format!(
+                "  __qxModules[{key_json}] = function () {{ return require({target_json}); }};"
+            ));
+            bundled_modules.push(expose_name.clone());
+        } else {
+            skipped_modules.push(expose_name.clone());
+        }
+    }
+
+    let mut globals_lines = vec![
+        "  var g = typeof globalThis !== \"undefined\" ? globalThis : window;".to_string(),
+        "  if (typeof g.global === \"undefined\") g.global = g;".to_string(),
+    ];
+    if let Some(proc_path) = aliases.get("process") {
+        let p = serde_json::to_string(&proc_path.to_string_lossy().to_string()).unwrap();
+        globals_lines.push(format!(
+            "  if (typeof g.process === \"undefined\") g.process = require({p});"
+        ));
+    }
+    if let Some(buf_path) = aliases.get("buffer") {
+        let p = serde_json::to_string(&buf_path.to_string_lossy().to_string()).unwrap();
+        globals_lines.push(format!(
+            "  if (typeof g.Buffer === \"undefined\") g.Buffer = require({p}).Buffer;"
+        ));
+    }
+
+    let entry_src = format!(
+        "(function () {{\n{globals}\n  var __qxModules = Object.create(null);\n{regs}\n  g.require = function require(id) {{\n    var fn = __qxModules[id];\n    if (fn) return fn();\n    throw new Error(\"Cannot find module '\" + id + \"'\");\n  }};\n}})();\n",
+        globals = globals_lines.join("\n"),
+        regs = registry_lines.join("\n"),
+    );
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // Write entry inside project_dir/.qx-rs-entry-<nanos>.js? Better: put in temp dir
+    // and set resolve.modules so `node_modules` resolves from project_dir.
+    let entry_path = std::env::temp_dir().join(format!("qx_rs_bundle_entry_{nanos}.js"));
+    fs::write(&entry_path, &entry_src)?;
+    let _entry_guard = TempFileGuard(entry_path.clone());
+
+    if let Some(parent) = req.output_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut resolve_aliases: Vec<(String, Vec<Option<String>>)> = aliases
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                vec![Some(v.to_string_lossy().to_string())],
+            )
+        })
+        .collect();
+    for &(name, _) in NODE_BUILTINS {
+        if let Some(v) = aliases.get(name) {
+            resolve_aliases.push((
+                format!("node:{name}"),
+                vec![Some(v.to_string_lossy().to_string())],
+            ));
+        }
+    }
+
+    let mut options = BundlerOptions::default();
+    options.cwd = Some(project_dir.clone());
+    options.input = Some(vec![InputItem {
+        name: Some("commonjs-browserify".to_string()),
+        import: entry_path.to_string_lossy().to_string(),
+    }]);
+    options.file = Some(req.output_path.to_string_lossy().to_string());
+    options.format = Some(OutputFormat::Iife);
+    options.platform = Some(Platform::Browser);
+    options.external = Some(IsExternal::from(
+        UNSUPPORTED_NODE_BUILTINS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect::<Vec<_>>(),
+    ));
+    options.resolve = Some(ResolveOptions {
+        alias: Some(resolve_aliases),
+        modules: Some(vec![
+            project_dir.join("node_modules").to_string_lossy().to_string(),
+            project_dir
+                .join("node_modules/@qooxdoo/framework/node_modules")
+                .to_string_lossy()
+                .to_string(),
+            "node_modules".to_string(),
+        ]),
+        ..ResolveOptions::default()
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .build()
+        .map_err(|e| BundleError::Rolldown(format!("tokio runtime: {e}")))?;
+
+    rt.block_on(async {
+        let mut bundler = Bundler::new(options)
+            .map_err(|e| BundleError::Rolldown(format!("{e:?}")))?;
+        bundler
+            .write()
+            .await
+            .map_err(|e| BundleError::Rolldown(format!("{e:?}")))?;
+        Ok::<(), BundleError>(())
+    })?;
+
+    let bytes_written = fs::metadata(&req.output_path)?.len() as usize;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(BundleResult {
+        output_path: req.output_path.clone(),
+        bundled_modules,
+        skipped_modules,
+        bytes_written,
+        elapsed_ms,
+    })
+}

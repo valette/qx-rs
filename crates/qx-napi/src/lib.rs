@@ -1,5 +1,6 @@
 use indexmap::IndexMap;
 use napi_derive::napi;
+use qx_core::bundle::{bundle_commonjs as core_bundle_commonjs, BundleRequest};
 use qx_core::class_file::{
     compile_class, compile_classes_parallel, default_environment_constants, CompileOptions,
     PrivateMangling,
@@ -180,6 +181,46 @@ pub fn analyze_project(
         scan_ms,
         compile_ms,
         elapsed_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+#[napi(object)]
+pub struct JsBundleRequest {
+    pub project_dir: String,
+    pub modules: Vec<String>,
+    pub local_modules_json: Option<String>,
+    pub output_path: String,
+}
+
+#[napi(object)]
+pub struct JsBundleResult {
+    pub output_path: String,
+    pub bundled_count: u32,
+    pub skipped_modules: Vec<String>,
+    pub bytes_written: u32,
+    pub elapsed_ms: f64,
+}
+
+#[napi]
+pub fn bundle_commonjs(req: JsBundleRequest) -> napi::Result<JsBundleResult> {
+    let local_modules: IndexMap<String, String> = match req.local_modules_json {
+        Some(ref s) if !s.trim().is_empty() => serde_json::from_str(s)
+            .map_err(|err| napi::Error::from_reason(format!("bad localModulesJson: {err}")))?,
+        _ => IndexMap::new(),
+    };
+    let res = core_bundle_commonjs(&BundleRequest {
+        project_dir: PathBuf::from(&req.project_dir),
+        modules: req.modules,
+        local_modules,
+        output_path: PathBuf::from(&req.output_path),
+    })
+    .map_err(|err| napi::Error::from_reason(err.to_string()))?;
+    Ok(JsBundleResult {
+        output_path: res.output_path.to_string_lossy().to_string(),
+        bundled_count: res.bundled_modules.len() as u32,
+        skipped_modules: res.skipped_modules,
+        bytes_written: res.bytes_written as u32,
+        elapsed_ms: res.elapsed_ms,
     })
 }
 

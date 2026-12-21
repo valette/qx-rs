@@ -13,3 +13,5 @@ walkdir.workspace = true
 rayon.workspace = true
 indexmap.workspace = true
 oxc.workspace = true
+rolldown.workspace = true
+tokio.workspace = true

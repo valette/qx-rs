@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use indexmap::IndexMap;
+use qx_core::bundle::{bundle_commonjs, BundleRequest};
 use qx_core::class_file::{
     apply_indirect_load_dependencies, compile_classes_parallel, CompileOptions,
 };
@@ -51,6 +52,20 @@ enum Commands {
         #[arg(long)]
         no_mangle: bool,
     },
+    /// Bundle CommonJS/ESM modules referenced in db.json using rolldown
+    Bundle {
+        /// Path to the Qooxdoo project directory
+        project_dir: PathBuf,
+        /// Path to db.json
+        #[arg(long)]
+        db: PathBuf,
+        /// Output JS file path
+        #[arg(long)]
+        out: PathBuf,
+        /// Only include modules from classes matching this prefix (e.g. "desk.")
+        #[arg(long)]
+        prefix: Option<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -70,6 +85,12 @@ fn main() -> ExitCode {
             output,
             no_mangle,
         } => run_minify(&input, &output, !no_mangle),
+        Commands::Bundle {
+            project_dir,
+            db,
+            out,
+            prefix,
+        } => run_bundle(&project_dir, &db, &out, prefix.as_deref()),
     }
 }
 
@@ -482,4 +503,50 @@ fn run_minify(input: &Path, output: &Path, mangle: bool) -> ExitCode {
         elapsed_ms
     );
     ExitCode::SUCCESS
+}
+
+fn run_bundle(project_dir: &Path, db_path: &Path, out: &Path, prefix: Option<&str>) -> ExitCode {
+    let db = match Database::load(db_path) {
+        Ok(db) => db,
+        Err(err) => {
+            eprintln!("error loading db.json: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut modules = BTreeSet::new();
+    for (cls, info) in &db.class_info {
+        if let Some(p) = prefix
+            && !cls.starts_with(p)
+        {
+            continue;
+        }
+        if let Some(cjs) = &info.commonjs_modules {
+            for m in cjs.keys() {
+                modules.insert(m.clone());
+            }
+        }
+    }
+    let modules: Vec<String> = modules.into_iter().collect();
+    match bundle_commonjs(&BundleRequest {
+        project_dir: project_dir.to_path_buf(),
+        modules,
+        local_modules: IndexMap::new(),
+        output_path: out.to_path_buf(),
+    }) {
+        Ok(res) => {
+            println!(
+                "Bundled {} modules ({:.2} MB) -> {} in {:.2} ms (skipped: {:?})",
+                res.bundled_modules.len(),
+                res.bytes_written as f64 / (1024.0 * 1024.0),
+                res.output_path.display(),
+                res.elapsed_ms,
+                res.skipped_modules
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error bundling: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

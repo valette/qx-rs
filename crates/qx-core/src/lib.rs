@@ -1,3 +1,4 @@
+pub mod bundle;
 pub mod class_file;
 pub mod config;
 pub mod db;
