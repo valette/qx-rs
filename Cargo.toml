@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/qx-core",
+  "crates/qx-napi",
+  "crates/qx-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+json5 = "0.4"
+thiserror = "2"
+walkdir = "2"
+rayon = "1"
+indexmap = { version = "2", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+napi = { version = "2", features = ["serde-json"] }
+napi-derive = "2"
+napi-build = "2"
+oxc = { version = "=0.158.0", features = ["ast_visit", "codegen", "minifier", "semantic", "transformer"] }

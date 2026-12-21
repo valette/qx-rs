@@ -1,0 +1,485 @@
+use clap::{Parser, Subcommand};
+use indexmap::IndexMap;
+use qx_core::class_file::{
+    apply_indirect_load_dependencies, compile_classes_parallel, CompileOptions,
+};
+use qx_core::config::discover_project_libraries;
+use qx_core::db::{Database, DbClassInfo};
+use qx_core::library::{LibrarySymbolTable, SymbolType};
+use qx_core::minify::{minify_js, MinifyOptions};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(name = "qx-rs", version, about = "Rust port of the Qooxdoo compiler")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Discover project libraries, scan all classes, and optionally verify against db.json
+    Scan {
+        /// Path to the Qooxdoo project directory (containing Manifest.json)
+        project_dir: PathBuf,
+        /// Optional path to a Qooxdoo db.json file to verify 100% class/library parity
+        #[arg(long)]
+        verify_db: Option<PathBuf>,
+    },
+    /// Transpile/analyse classes in parallel using oxc and optionally verify against db.json
+    Analyze {
+        /// Path to the Qooxdoo project directory
+        project_dir: PathBuf,
+        /// Optional path to a Qooxdoo db.json file to compare classInfo parity
+        #[arg(long)]
+        verify_db: Option<PathBuf>,
+        /// Optional output directory to emit transpiled .js and .js.map files
+        #[arg(long)]
+        emit_dir: Option<PathBuf>,
+    },
+    /// Minify a JS file using oxc_minifier
+    Minify {
+        /// Input JS file path
+        input: PathBuf,
+        /// Output JS file path
+        output: PathBuf,
+        /// Disable identifier mangling
+        #[arg(long)]
+        no_mangle: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Scan {
+            project_dir,
+            verify_db,
+        } => run_scan(&project_dir, verify_db.as_deref()),
+        Commands::Analyze {
+            project_dir,
+            verify_db,
+            emit_dir,
+        } => run_analyze(&project_dir, verify_db.as_deref(), emit_dir.as_deref()),
+        Commands::Minify {
+            input,
+            output,
+            no_mangle,
+        } => run_minify(&input, &output, !no_mangle),
+    }
+}
+
+fn run_scan(project_dir: &Path, verify_db: Option<&Path>) -> ExitCode {
+    let start = Instant::now();
+    let lib_dirs = match discover_project_libraries(project_dir) {
+        Ok(dirs) => dirs,
+        Err(err) => {
+            eprintln!("error discovering libraries: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let table = match LibrarySymbolTable::from_library_dirs(&lib_dirs) {
+        Ok(table) => table,
+        Err(err) => {
+            eprintln!("error scanning libraries: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    let mut total_classes = 0usize;
+    println!("Libraries ({}):", table.libraries().len());
+    for lib in table.libraries() {
+        total_classes += lib.classes.len();
+        println!(
+            "  - {:24} v{:<8} {:5} classes  ({})",
+            lib.namespace,
+            lib.version,
+            lib.classes.len(),
+            lib.root_dir.display()
+        );
+    }
+    println!("Total classes: {total_classes} (scanned in {elapsed_ms:.2} ms)");
+
+    if let Some(db_path) = verify_db {
+        let db = match Database::load(db_path) {
+            Ok(db) => db,
+            Err(err) => {
+                eprintln!("error loading db.json: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let mut mismatches = 0usize;
+
+        for (ns, expected_ver) in &db.libraries {
+            match table.find_library(ns) {
+                Some(lib) if &lib.version == expected_ver => {}
+                Some(lib) => {
+                    eprintln!(
+                        "MISMATCH library version for {ns}: expected {expected_ver}, got {}",
+                        lib.version
+                    );
+                    mismatches += 1;
+                }
+                None => {
+                    eprintln!("MISSING library: {ns} (expected v{expected_ver})");
+                    mismatches += 1;
+                }
+            }
+        }
+
+        for (class_name, info) in &db.class_info {
+            match table.get_symbol_type(class_name) {
+                Some(lookup) if lookup.symbol_type == SymbolType::Class => {
+                    if let Some(expected_lib) = info.library_name.as_deref()
+                        && lookup.library_namespace != expected_lib
+                    {
+                        eprintln!(
+                            "MISMATCH library for {class_name}: expected {expected_lib}, got {}",
+                            lookup.library_namespace
+                        );
+                        mismatches += 1;
+                    }
+                }
+                Some(lookup) => {
+                    eprintln!(
+                        "MISMATCH symbol type for {class_name}: expected Class, got {:?}",
+                        lookup.symbol_type
+                    );
+                    mismatches += 1;
+                }
+                None => {
+                    eprintln!("MISSING class in symbol table: {class_name}");
+                    mismatches += 1;
+                }
+            }
+        }
+
+        if mismatches > 0 {
+            eprintln!("Verification FAILED with {mismatches} mismatches");
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "Verified {} libraries and {} classes against {}: 0 mismatches",
+            db.libraries.len(),
+            db.class_info.len(),
+            db_path.display()
+        );
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn run_analyze(project_dir: &Path, verify_db: Option<&Path>, emit_dir: Option<&Path>) -> ExitCode {
+    let total_start = Instant::now();
+    let lib_dirs = match discover_project_libraries(project_dir) {
+        Ok(dirs) => dirs,
+        Err(err) => {
+            eprintln!("error discovering libraries: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let table = match LibrarySymbolTable::from_library_dirs(&lib_dirs) {
+        Ok(table) => table,
+        Err(err) => {
+            eprintln!("error scanning libraries: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let scan_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+
+    let expected_db = match verify_db {
+        Some(p) => match Database::load(p) {
+            Ok(db) => Some(db),
+            Err(err) => {
+                eprintln!("error loading db.json: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let mut classes = Vec::new();
+    if let Some(ref db) = expected_db {
+        for class_name in db.class_info.keys() {
+            if let Some(lib) = table.get_library_from_classname(class_name)
+                && let Some(path) = lib.get_class_source_path(class_name)
+            {
+                classes.push((class_name.clone(), lib.namespace.clone(), path));
+            }
+        }
+    } else {
+        for lib in table.libraries() {
+            for class_name in &lib.classes {
+                if let Some(path) = lib.get_class_source_path(class_name) {
+                    classes.push((class_name.clone(), lib.namespace.clone(), path));
+                }
+            }
+        }
+    }
+
+    let emit_code = emit_dir.is_some();
+    let opts = CompileOptions {
+        emit_code,
+        ..CompileOptions::default()
+    };
+
+    let compile_start = Instant::now();
+    let results = compile_classes_parallel(&classes, &table, &opts);
+    let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.0;
+
+    let mut collected: IndexMap<String, DbClassInfo> = IndexMap::new();
+    let mut parse_errors = 0usize;
+    let mut fatal_errors = 0usize;
+
+    for res in results {
+        match res {
+            Ok(tr) => {
+                if tr.db_class_info.fatal_compile_error == Some(true) {
+                    fatal_errors += 1;
+                }
+                if let Some(out_root) = emit_dir
+                    && let Some(code) = tr.code
+                {
+                    let rel = format!("{}.js", tr.class_name.replace('.', "/"));
+                    let out_path = out_root.join(rel);
+                    if let Some(parent) = out_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(&out_path, code);
+                    if let Some(map) = tr.source_map {
+                        let _ = fs::write(out_path.with_extension("js.map"), map);
+                    }
+                }
+                collected.insert(tr.class_name, tr.db_class_info);
+            }
+            Err(err) => {
+                parse_errors += 1;
+                if parse_errors <= 10 {
+                    eprintln!("COMPILE ERROR: {err}");
+                }
+            }
+        }
+    }
+
+    apply_indirect_load_dependencies(&mut collected);
+
+    println!(
+        "Analyzed {} classes in {:.2} ms (scan: {:.2} ms, oxc: {:.2} ms, parse_errors: {}, fatal_no_class: {})",
+        collected.len(),
+        total_start.elapsed().as_secs_f64() * 1000.0,
+        scan_ms,
+        compile_ms,
+        parse_errors,
+        fatal_errors
+    );
+
+    if let Some(db) = expected_db {
+        compare_with_db(&collected, &db);
+    }
+
+    if parse_errors > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn compare_with_db(actual: &IndexMap<String, DbClassInfo>, expected: &Database) {
+    let mut extends_ok = 0usize;
+    let mut include_ok = 0usize;
+    let mut implement_ok = 0usize;
+    let mut defer_ok = 0usize;
+    let mut assets_ok = 0usize;
+    let mut theme_meta_ok = 0usize;
+    let mut aliases_ok = 0usize;
+    let mut cjs_ok = 0usize;
+    let mut env_prov_ok = 0usize;
+    let mut deps_exact_ok = 0usize;
+    let mut total = 0usize;
+
+    let mut samples_meta: Vec<String> = Vec::new();
+    let mut samples_missing: Vec<String> = Vec::new();
+    let mut samples_extra: Vec<String> = Vec::new();
+    let mut missing_dep_total = 0usize;
+    let mut extra_dep_total = 0usize;
+
+    for (class_name, exp) in &expected.class_info {
+        let Some(act) = actual.get(class_name) else {
+            continue;
+        };
+        total += 1;
+
+        if act.extends == exp.extends {
+            extends_ok += 1;
+        } else if samples_meta.len() < 15 {
+            samples_meta.push(format!("{class_name}: extends exp={:?} act={:?}", exp.extends, act.extends));
+        }
+
+        let exp_inc: BTreeSet<_> = exp.include.iter().flatten().collect();
+        let act_inc: BTreeSet<_> = act.include.iter().flatten().collect();
+        if exp_inc == act_inc {
+            include_ok += 1;
+        } else if samples_meta.len() < 15 {
+            samples_meta.push(format!("{class_name}: include exp={exp_inc:?} act={act_inc:?}"));
+        }
+
+        let exp_imp: BTreeSet<_> = exp.implement.iter().flatten().collect();
+        let act_imp: BTreeSet<_> = act.implement.iter().flatten().collect();
+        if exp_imp == act_imp {
+            implement_ok += 1;
+        } else if samples_meta.len() < 15 {
+            samples_meta.push(format!("{class_name}: implement exp={exp_imp:?} act={act_imp:?}"));
+        }
+
+        let exp_def = exp.has_defer.unwrap_or(false);
+        let act_def = act.has_defer.unwrap_or(false);
+        if exp_def == act_def {
+            defer_ok += 1;
+        } else if samples_meta.len() < 15 {
+            samples_meta.push(format!("{class_name}: hasDefer exp={exp_def} act={act_def}"));
+        }
+
+        let exp_assets: BTreeSet<_> = exp.assets.iter().flatten().collect();
+        let act_assets: BTreeSet<_> = act.assets.iter().flatten().collect();
+        if exp_assets == act_assets {
+            assets_ok += 1;
+        } else if samples_meta.len() < 15 {
+            samples_meta.push(format!("{class_name}: assets exp={exp_assets:?} act={act_assets:?}"));
+        }
+
+        let exp_tm = exp.theme_meta.as_ref().map(|m| m.keys().collect::<BTreeSet<_>>()).unwrap_or_default();
+        let act_tm = act.theme_meta.as_ref().map(|m| m.keys().collect::<BTreeSet<_>>()).unwrap_or_default();
+        if exp_tm == act_tm && exp.theme_meta == act.theme_meta {
+            theme_meta_ok += 1;
+        } else if samples_meta.len() < 15 {
+            samples_meta.push(format!("{class_name}: themeMeta exp={:?} act={:?}", exp.theme_meta, act.theme_meta));
+        }
+
+        if exp.aliases == act.aliases {
+            aliases_ok += 1;
+        } else if samples_meta.len() < 15 {
+            samples_meta.push(format!("{class_name}: aliases mismatch"));
+        }
+
+        let exp_cjs: BTreeSet<_> = exp.commonjs_modules.iter().flat_map(|m| m.keys()).collect();
+        let act_cjs: BTreeSet<_> = act.commonjs_modules.iter().flat_map(|m| m.keys()).collect();
+        if exp_cjs == act_cjs {
+            cjs_ok += 1;
+        } else if samples_meta.len() < 15 {
+            samples_meta.push(format!("{class_name}: commonjsModules exp={exp_cjs:?} act={act_cjs:?}"));
+        }
+
+        let exp_ep: BTreeSet<_> = exp.environment.iter().flat_map(|e| &e.provided).collect();
+        let act_ep: BTreeSet<_> = act.environment.iter().flat_map(|e| &e.provided).collect();
+        if exp_ep == act_ep {
+            env_prov_ok += 1;
+        } else if samples_meta.len() < 15 {
+            samples_meta.push(format!("{class_name}: env.provided exp={exp_ep:?} act={act_ep:?}"));
+        }
+
+        let exp_deps: BTreeSet<_> = exp.depends_on.iter().flat_map(|m| m.keys()).collect();
+        let act_deps: BTreeSet<_> = act.depends_on.iter().flat_map(|m| m.keys()).collect();
+        if exp_deps == act_deps {
+            deps_exact_ok += 1;
+        } else {
+            let missing: Vec<_> = exp_deps.difference(&act_deps).collect();
+            let extra: Vec<_> = act_deps.difference(&exp_deps).collect();
+            missing_dep_total += missing.len();
+            extra_dep_total += extra.len();
+            if !missing.is_empty() && samples_missing.len() < 15 {
+                samples_missing.push(format!("{class_name}: missing={missing:?}"));
+            }
+            if !extra.is_empty() && samples_extra.len() < 15 {
+                samples_extra.push(format!("{class_name}: extra={extra:?}"));
+            }
+        }
+    }
+
+    println!("\nParity vs db.json ({total} classes):");
+    println!("  extends:             {extends_ok}/{total}");
+    println!("  include:             {include_ok}/{total}");
+    println!("  implement:           {implement_ok}/{total}");
+    println!("  hasDefer:            {defer_ok}/{total}");
+    println!("  assets:              {assets_ok}/{total}");
+    println!("  themeMeta:           {theme_meta_ok}/{total}");
+    println!("  aliases:             {aliases_ok}/{total}");
+    println!("  commonjsModules:     {cjs_ok}/{total}");
+    println!("  environment.provided:{env_prov_ok}/{total}");
+    println!(
+        "  dependsOn (keys):    {deps_exact_ok}/{total} (total missing={missing_dep_total}, extra={extra_dep_total})"
+    );
+    if !samples_meta.is_empty() {
+        println!("\nMeta diffs:");
+        for s in samples_meta {
+            println!("  - {s}");
+        }
+    }
+    if !samples_missing.is_empty() {
+        println!("\nMissing dependsOn diffs (up to 15):");
+        for s in samples_missing {
+            println!("  - {s}");
+        }
+    }
+    if !samples_extra.is_empty() {
+        println!("\nExtra dependsOn diffs (up to 15):");
+        for s in samples_extra {
+            println!("  - {s}");
+        }
+    }
+}
+
+fn run_minify(input: &Path, output: &Path, mangle: bool) -> ExitCode {
+    let source = match fs::read_to_string(input) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error reading {}: {err}", input.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let filename = input
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("input.js");
+
+    let start = Instant::now();
+    let res = match minify_js(
+        &source,
+        filename,
+        &MinifyOptions {
+            mangle,
+            source_map: true,
+        },
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error minifying: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    if let Err(err) = fs::write(output, &res.code) {
+        eprintln!("error writing {}: {err}", output.display());
+        return ExitCode::FAILURE;
+    }
+    if let Some(map) = &res.map {
+        let _ = fs::write(output.with_extension("js.map"), map);
+    }
+
+    println!(
+        "Minified {} ({} B) -> {} ({} B) in {:.2} ms",
+        input.display(),
+        source.len(),
+        output.display(),
+        res.code.len(),
+        elapsed_ms
+    );
+    ExitCode::SUCCESS
+}
