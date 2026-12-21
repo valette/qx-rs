@@ -15,3 +15,5 @@ indexmap.workspace = true
 oxc.workspace = true
 rolldown.workspace = true
 tokio.workspace = true
+imagesize.workspace = true
+quick-xml.workspace = true

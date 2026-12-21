@@ -54,6 +54,8 @@ pub struct Library {
     pub known_symbols: HashMap<String, SymbolType>,
     pub source_file_extensions: HashMap<String, String>,
     pub environment_checks: IndexMap<String, EnvironmentCheck>,
+    pub add_script: Vec<String>,
+    pub add_css: Vec<String>,
     pub classes: Vec<String>,
 }
 
@@ -113,6 +115,14 @@ impl Library {
             }
         }
 
+        let (add_script, add_css) = match manifest.external_resources {
+            Some(ext) => (
+                ext.script.unwrap_or_default(),
+                ext.css.unwrap_or_default(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+
         Ok(Self {
             namespace: manifest.provides.namespace,
             version: manifest.info.version,
@@ -124,6 +134,8 @@ impl Library {
             known_symbols: HashMap::new(),
             source_file_extensions: HashMap::new(),
             environment_checks,
+            add_script,
+            add_css,
             classes: Vec::new(),
         })
     }

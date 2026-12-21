@@ -1,11 +1,15 @@
 pub mod bundle;
 pub mod class_file;
+pub mod compiler;
 pub mod config;
 pub mod db;
+pub mod dep_graph;
+pub mod i18n;
 pub mod jsdoc;
 pub mod library;
 pub mod manifest;
 pub mod minify;
+pub mod resources;
 
 #[cfg(test)]
 mod tests {

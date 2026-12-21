@@ -1,4 +1,6 @@
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -89,4 +91,71 @@ pub fn discover_project_libraries(project_dir: &Path) -> Result<Vec<PathBuf>, Co
     push_if_manifest(framework_dir, &mut dirs, &mut seen);
 
     Ok(dirs)
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CompileJson {
+    #[serde(default)]
+    pub targets: Vec<TargetConfig>,
+    #[serde(rename = "defaultTarget", default)]
+    pub default_target: Option<String>,
+    #[serde(default)]
+    pub locales: Vec<String>,
+    #[serde(default)]
+    pub environment: IndexMap<String, Value>,
+    #[serde(default)]
+    pub applications: Vec<ApplicationConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TargetConfig {
+    #[serde(rename = "type")]
+    pub target_type: String,
+    #[serde(rename = "outputPath")]
+    pub output_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ApplicationConfig {
+    pub class: String,
+    #[serde(default)]
+    pub theme: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(rename = "type", default)]
+    pub app_type: Option<String>,
+    #[serde(rename = "bootPath", default)]
+    pub boot_path: Option<String>,
+    #[serde(default)]
+    pub default: Option<bool>,
+    #[serde(default)]
+    pub deploy: Option<bool>,
+    #[serde(rename = "outputPath", default)]
+    pub output_path: Option<String>,
+    #[serde(default)]
+    pub environment: IndexMap<String, Value>,
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(rename = "localModules", default)]
+    pub local_modules: IndexMap<String, String>,
+}
+
+impl CompileJson {
+    pub fn load_from_dir(project_dir: &Path) -> Result<Self, ConfigError> {
+        Self::load_from_file(&project_dir.join("compile.json"))
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self, ConfigError> {
+        let content = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        json5::from_str(&content).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
 }

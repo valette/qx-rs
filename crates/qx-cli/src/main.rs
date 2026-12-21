@@ -4,6 +4,7 @@ use qx_core::bundle::{bundle_commonjs, BundleRequest};
 use qx_core::class_file::{
     apply_indirect_load_dependencies, compile_classes_parallel, CompileOptions,
 };
+use qx_core::compiler::{compile_project, deploy_project, BuildOptions, DeployOptions};
 use qx_core::config::discover_project_libraries;
 use qx_core::db::{Database, DbClassInfo};
 use qx_core::library::{LibrarySymbolTable, SymbolType};
@@ -66,6 +67,43 @@ enum Commands {
         #[arg(long)]
         prefix: Option<String>,
     },
+    /// Standalone compile (zero Node.js) for source or build targets
+    Compile {
+        /// Path to the Qooxdoo project directory
+        project_dir: PathBuf,
+        /// Target type: source or build
+        #[arg(short, long, default_value = "source")]
+        target: String,
+        /// Application name(s) to compile (comma-separated)
+        #[arg(long)]
+        app_name: Option<String>,
+        /// Override output directory
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Delete target output directory before compiling
+        #[arg(long)]
+        clean: bool,
+        /// Minification mode for build target: off, minify, or mangle
+        #[arg(short, long, default_value = "mangle")]
+        minify: String,
+    },
+    /// Standalone build and deploy (zero Node.js)
+    Deploy {
+        /// Path to the Qooxdoo project directory
+        project_dir: PathBuf,
+        /// Deployment output directory
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Application name(s) to deploy (comma-separated)
+        #[arg(long)]
+        app_name: Option<String>,
+        /// Clean build and deploy directories first
+        #[arg(long)]
+        clean: bool,
+        /// Keep source maps in deployed output
+        #[arg(short = 'm', long)]
+        source_maps: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -91,6 +129,21 @@ fn main() -> ExitCode {
             out,
             prefix,
         } => run_bundle(&project_dir, &db, &out, prefix.as_deref()),
+        Commands::Compile {
+            project_dir,
+            target,
+            app_name,
+            out_dir,
+            clean,
+            minify,
+        } => run_compile(&project_dir, &target, app_name.as_deref(), out_dir, clean, &minify),
+        Commands::Deploy {
+            project_dir,
+            out,
+            app_name,
+            clean,
+            source_maps,
+        } => run_deploy(&project_dir, &out, app_name.as_deref(), clean, source_maps),
     }
 }
 
@@ -546,6 +599,89 @@ fn run_bundle(project_dir: &Path, db_path: &Path, out: &Path, prefix: Option<&st
         }
         Err(err) => {
             eprintln!("error bundling: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_app_names(s: Option<&str>) -> Option<Vec<String>> {
+    s.map(|raw| {
+        raw.split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect()
+    })
+}
+
+fn run_compile(
+    project_dir: &Path,
+    target: &str,
+    app_name: Option<&str>,
+    out_dir: Option<PathBuf>,
+    clean: bool,
+    minify: &str,
+) -> ExitCode {
+    match compile_project(&BuildOptions {
+        project_dir: project_dir.to_path_buf(),
+        target: target.to_string(),
+        app_names: parse_app_names(app_name),
+        out_dir_override: out_dir,
+        clean,
+        minify: minify.to_string(),
+    }) {
+        Ok(summary) => {
+            println!(
+                "Compiled target '{}' -> {} in {:.2} ms (compiled {} / {} classes):",
+                summary.target,
+                summary.output_dir.display(),
+                summary.elapsed_ms,
+                summary.compiled_classes,
+                summary.total_classes
+            );
+            for app in summary.apps {
+                println!(
+                    "  - {:16} {} classes, {} resources, {} cjs modules, index.js = {:.2} KB",
+                    app.name,
+                    app.class_count,
+                    app.resource_count,
+                    app.bundled_modules,
+                    app.index_js_bytes as f64 / 1024.0
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("compile error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_deploy(
+    project_dir: &Path,
+    out: &Path,
+    app_name: Option<&str>,
+    clean: bool,
+    source_maps: bool,
+) -> ExitCode {
+    match deploy_project(&DeployOptions {
+        project_dir: project_dir.to_path_buf(),
+        deploy_dir: out.to_path_buf(),
+        app_names: parse_app_names(app_name),
+        clean,
+        source_maps,
+    }) {
+        Ok(summary) => {
+            println!(
+                "Deployed {} app(s) -> {} in {:.2} ms",
+                summary.apps.len(),
+                out.display(),
+                summary.elapsed_ms
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("deploy error: {err}");
             ExitCode::FAILURE
         }
     }

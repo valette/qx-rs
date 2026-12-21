@@ -55,6 +55,8 @@ pub struct ManifestProvides {
     pub transpiled: Option<String>,
     #[serde(rename = "environmentChecks", default)]
     pub environment_checks: Option<IndexMap<String, String>>,
+    #[serde(default)]
+    pub fonts: Option<IndexMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
