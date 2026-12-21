@@ -45,7 +45,10 @@ pub struct EnvironmentCheck {
 #[derive(Debug, Clone)]
 pub struct Library {
     pub namespace: String,
+    pub name: String,
     pub version: String,
+    pub summary: String,
+    pub description: String,
     pub root_dir: PathBuf,
     pub source_path: String,
     pub resource_path: String,
@@ -125,7 +128,10 @@ impl Library {
 
         Ok(Self {
             namespace: manifest.provides.namespace,
+            name: manifest.info.name,
             version: manifest.info.version,
+            summary: manifest.info.summary.unwrap_or_default(),
+            description: manifest.info.description.unwrap_or_default(),
             root_dir,
             source_path,
             resource_path,

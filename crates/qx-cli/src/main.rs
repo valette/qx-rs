@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use indexmap::IndexMap;
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use qx_core::bundle::{bundle_commonjs, BundleRequest};
 use qx_core::class_file::{
     apply_indirect_load_dependencies, compile_classes_parallel, CompileOptions,
@@ -10,14 +11,20 @@ use qx_core::db::{Database, DbClassInfo};
 use qx_core::library::{LibrarySymbolTable, SymbolType};
 use qx_core::meta::build_meta_database;
 use qx_core::minify::{minify_js, MinifyOptions};
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
-#[command(name = "qx-rs", version, about = "Rust port of the Qooxdoo compiler")]
+#[command(
+    name = "qx-rs",
+    version,
+    about = "Fast Rust compiler for Qooxdoo 7.9.4 projects (compile, deploy, meta)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -28,6 +35,7 @@ enum Commands {
     /// Discover project libraries, scan all classes, and optionally verify against db.json
     Scan {
         /// Path to the Qooxdoo project directory (containing Manifest.json)
+        #[arg(default_value = ".")]
         project_dir: PathBuf,
         /// Optional path to a Qooxdoo db.json file to verify 100% class/library parity
         #[arg(long)]
@@ -36,6 +44,7 @@ enum Commands {
     /// Transpile/analyse classes in parallel using oxc and optionally verify against db.json
     Analyze {
         /// Path to the Qooxdoo project directory
+        #[arg(default_value = ".")]
         project_dir: PathBuf,
         /// Optional path to a Qooxdoo db.json file to compare classInfo parity
         #[arg(long)]
@@ -71,45 +80,218 @@ enum Commands {
     /// Standalone compile (zero Node.js) for source or build targets
     Compile {
         /// Path to the Qooxdoo project directory
+        #[arg(default_value = ".")]
         project_dir: PathBuf,
-        /// Target type: source or build
-        #[arg(short, long, default_value = "source")]
-        target: String,
+        /// Config file path (default: <project_dir>/compile.json)
+        #[arg(short = 'c', long)]
+        config_file: Option<PathBuf>,
+        /// Target type: source or build (defaults to compile.json's defaultTarget)
+        #[arg(short = 't', long)]
+        target: Option<String>,
+        /// Prefix applied to the target's output path
+        #[arg(long)]
+        output_path_prefix: Option<PathBuf>,
+        /// Compile for the given locale(s) (repeatable)
+        #[arg(short = 'l', long = "locale")]
+        locales: Vec<String>,
+        /// Override environment setting (repeatable, key=value)
+        #[arg(long = "set-env")]
+        set_env: Vec<String>,
         /// Application name(s) to compile (comma-separated)
         #[arg(long)]
         app_name: Option<String>,
-        /// Override output directory
+        /// Override application class
         #[arg(long)]
-        out_dir: Option<PathBuf>,
+        app_class: Option<String>,
+        /// Override application theme class
+        #[arg(long)]
+        app_theme: Option<String>,
+        /// Compile only applications belonging to this group
+        #[arg(long)]
+        app_group: Option<String>,
+        /// Watch source files and recompile incrementally on change
+        #[arg(short = 'w', long)]
+        watch: bool,
+        /// Log changed file paths that trigger watch rebuilds
+        #[arg(long)]
+        watch_debug: bool,
         /// Delete target output directory before compiling
-        #[arg(long)]
+        #[arg(short = 'D', long)]
         clean: bool,
+        /// Automatically erase output directory when environment or compiler version changes
+        #[arg(short = 'e', long, default_value_t = true, action = clap::ArgAction::Set)]
+        erase: bool,
         /// Minification mode for build target: off, minify, or mangle
-        #[arg(short, long, default_value = "mangle")]
+        #[arg(short = 'm', long, default_value = "mangle", value_parser = ["off", "minify", "mangle"])]
         minify: String,
+        /// Whether to mangle private identifiers (__foo)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        mangle_privates: bool,
+        /// Save unminified index.js.unminified (build target only)
+        #[arg(short = 'u', long)]
+        save_unminified: bool,
+        /// Embed sourcesContent in source maps
+        #[arg(long)]
+        save_source_in_map: bool,
+        /// Emit source map paths relative to project directory
+        #[arg(long)]
+        source_map_relative_paths: bool,
+        /// Inline local external scripts (urisBefore) into index.js
+        #[arg(long)]
+        inline_external_scripts: bool,
+        /// Inject qx.$$createdAt metadata on objects
+        #[arg(long)]
+        add_created_at: bool,
+        /// Include stack traces in qx.$$createdAt metadata
+        #[arg(long)]
+        verbose_created_at: bool,
+        /// Write qx.libraryInfoMap into environment settings
+        #[arg(short = 'I', long, default_value_t = true, action = clap::ArgAction::Set)]
+        write_library_info: bool,
+        /// Write <app>/compile-info.json summary
+        #[arg(long)]
+        write_compile_info: bool,
+        /// Write all translation entries instead of only referenced msgids
+        #[arg(long)]
+        write_all_translations: bool,
+        /// Update source .po files with newly discovered translation strings
+        #[arg(long)]
+        update_po_files: bool,
+        /// Policy for library translation strings when updating .po files
+        #[arg(long, default_value = "ignore", value_parser = ["ignore", "untranslated", "all"])]
+        library_po: String,
+        /// Prefer local font files over CDNs
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        local_fonts: bool,
+        /// Enable verbose progress logging
+        #[arg(short = 'v', long)]
+        verbose: bool,
+        /// Suppress normal progress output
+        #[arg(short = 'q', long)]
+        quiet: bool,
     },
     /// Standalone build and deploy (zero Node.js)
     Deploy {
         /// Path to the Qooxdoo project directory
+        #[arg(default_value = ".")]
         project_dir: PathBuf,
         /// Deployment output directory
-        #[arg(short, long)]
+        #[arg(short = 'o', long)]
         out: PathBuf,
+        /// Config file path (default: <project_dir>/compile.json)
+        #[arg(short = 'c', long)]
+        config_file: Option<PathBuf>,
+        /// Prefix applied to the intermediate build output path
+        #[arg(long)]
+        output_path_prefix: Option<PathBuf>,
+        /// Compile for the given locale(s) (repeatable)
+        #[arg(short = 'l', long = "locale")]
+        locales: Vec<String>,
+        /// Override environment setting (repeatable, key=value)
+        #[arg(long = "set-env")]
+        set_env: Vec<String>,
         /// Application name(s) to deploy (comma-separated)
         #[arg(long)]
         app_name: Option<String>,
-        /// Clean build and deploy directories first
+        /// Override application class
         #[arg(long)]
+        app_class: Option<String>,
+        /// Override application theme class
+        #[arg(long)]
+        app_theme: Option<String>,
+        /// Deploy only applications belonging to this group
+        #[arg(long)]
+        app_group: Option<String>,
+        /// Clean build and deploy directories first
+        #[arg(short = 'D', long)]
         clean: bool,
+        /// Automatically erase build directory when environment or compiler version changes
+        #[arg(short = 'e', long, default_value_t = true, action = clap::ArgAction::Set)]
+        erase: bool,
         /// Keep source maps in deployed output
         #[arg(short = 'm', long)]
         source_maps: bool,
+        /// Embed sourcesContent in source maps
+        #[arg(long)]
+        save_source_in_map: bool,
+        /// Emit source map paths relative to project directory
+        #[arg(long)]
+        source_map_relative_paths: bool,
+        /// Inline local external scripts (urisBefore) into index.js
+        #[arg(long)]
+        inline_external_scripts: bool,
+        /// Whether to mangle private identifiers (__foo)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        mangle_privates: bool,
+        /// Write <app>/compile-info.json summary
+        #[arg(long)]
+        write_compile_info: bool,
+        /// Write all translation entries instead of only referenced msgids
+        #[arg(long)]
+        write_all_translations: bool,
+        /// Prefer local font files over CDNs
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        local_fonts: bool,
+        /// Enable verbose progress logging
+        #[arg(short = 'v', long)]
+        verbose: bool,
+        /// Suppress normal progress output
+        #[arg(short = 'q', long)]
+        quiet: bool,
     },
     /// Generate compiled/meta/*.json and db.json API metadata natively in Rust
     Meta {
         /// Path to the Qooxdoo project directory
+        #[arg(default_value = ".")]
         project_dir: PathBuf,
     },
+}
+
+fn parse_env_value(raw: &str) -> Value {
+    match raw {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        "null" => Value::Null,
+        _ => {
+            if let Ok(i) = raw.parse::<i64>() {
+                Value::Number(i.into())
+            } else if let Ok(f) = raw.parse::<f64>()
+                && let Some(n) = serde_json::Number::from_f64(f)
+            {
+                Value::Number(n)
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+    }
+}
+
+fn parse_set_env(items: &[String]) -> Result<IndexMap<String, Value>, String> {
+    let mut map = IndexMap::new();
+    for kv in items {
+        let Some((k, v)) = kv.split_once('=') else {
+            return Err(format!(
+                "invalid --set-env '{kv}': expected key=value"
+            ));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!(
+                "invalid --set-env '{kv}': key cannot be empty"
+            ));
+        }
+        map.insert(key.to_string(), parse_env_value(v));
+    }
+    Ok(map)
+}
+
+fn parse_app_names(s: Option<&str>) -> Option<Vec<String>> {
+    s.map(|raw| {
+        raw.split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect()
+    })
 }
 
 fn main() -> ExitCode {
@@ -137,19 +319,144 @@ fn main() -> ExitCode {
         } => run_bundle(&project_dir, &db, &out, prefix.as_deref()),
         Commands::Compile {
             project_dir,
+            config_file,
             target,
+            output_path_prefix,
+            locales,
+            set_env,
             app_name,
-            out_dir,
+            app_class,
+            app_theme,
+            app_group,
+            watch,
+            watch_debug,
             clean,
+            erase,
             minify,
-        } => run_compile(&project_dir, &target, app_name.as_deref(), out_dir, clean, &minify),
+            mangle_privates,
+            save_unminified,
+            save_source_in_map,
+            source_map_relative_paths,
+            inline_external_scripts,
+            add_created_at,
+            verbose_created_at,
+            write_library_info,
+            write_compile_info,
+            write_all_translations,
+            update_po_files,
+            library_po,
+            local_fonts,
+            verbose,
+            quiet,
+        } => {
+            let env_overrides = match parse_set_env(&set_env) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let opts = BuildOptions {
+                project_dir,
+                config_file,
+                target,
+                out_dir_override: None,
+                output_path_prefix,
+                locales_override: if locales.is_empty() {
+                    None
+                } else {
+                    Some(locales)
+                },
+                env_overrides,
+                app_names: parse_app_names(app_name.as_deref()),
+                app_class_override: app_class,
+                app_theme_override: app_theme,
+                app_group,
+                clean,
+                erase,
+                minify,
+                mangle_privates,
+                save_unminified,
+                save_source_in_map,
+                source_map_relative_paths,
+                inline_external_scripts,
+                add_created_at,
+                verbose_created_at,
+                write_library_info,
+                write_compile_info,
+                write_all_translations,
+                update_po_files,
+                library_po,
+                local_fonts,
+                verbose,
+                quiet,
+            };
+            if watch {
+                run_watch(opts, watch_debug)
+            } else {
+                run_compile(&opts)
+            }
+        }
         Commands::Deploy {
             project_dir,
             out,
+            config_file,
+            output_path_prefix,
+            locales,
+            set_env,
             app_name,
+            app_class,
+            app_theme,
+            app_group,
             clean,
+            erase,
             source_maps,
-        } => run_deploy(&project_dir, &out, app_name.as_deref(), clean, source_maps),
+            save_source_in_map,
+            source_map_relative_paths,
+            inline_external_scripts,
+            mangle_privates,
+            write_compile_info,
+            write_all_translations,
+            local_fonts,
+            verbose,
+            quiet,
+        } => {
+            let env_overrides = match parse_set_env(&set_env) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            run_deploy(&DeployOptions {
+                project_dir,
+                deploy_dir: out,
+                config_file,
+                output_path_prefix,
+                locales_override: if locales.is_empty() {
+                    None
+                } else {
+                    Some(locales)
+                },
+                env_overrides,
+                app_names: parse_app_names(app_name.as_deref()),
+                app_class_override: app_class,
+                app_theme_override: app_theme,
+                app_group,
+                clean,
+                erase,
+                source_maps,
+                save_source_in_map,
+                source_map_relative_paths,
+                inline_external_scripts,
+                write_compile_info,
+                write_all_translations,
+                local_fonts,
+                mangle_privates,
+                verbose,
+                quiet,
+            })
+        }
         Commands::Meta { project_dir } => run_meta(&project_dir),
     }
 }
@@ -611,49 +918,28 @@ fn run_bundle(project_dir: &Path, db_path: &Path, out: &Path, prefix: Option<&st
     }
 }
 
-fn parse_app_names(s: Option<&str>) -> Option<Vec<String>> {
-    s.map(|raw| {
-        raw.split(',')
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect()
-    })
-}
-
-fn run_compile(
-    project_dir: &Path,
-    target: &str,
-    app_name: Option<&str>,
-    out_dir: Option<PathBuf>,
-    clean: bool,
-    minify: &str,
-) -> ExitCode {
-    match compile_project(&BuildOptions {
-        project_dir: project_dir.to_path_buf(),
-        target: target.to_string(),
-        app_names: parse_app_names(app_name),
-        out_dir_override: out_dir,
-        clean,
-        minify: minify.to_string(),
-    }) {
+fn run_compile(opts: &BuildOptions) -> ExitCode {
+    match compile_project(opts) {
         Ok(summary) => {
-            println!(
-                "Compiled target '{}' -> {} in {:.2} ms (compiled {} / {} classes):",
-                summary.target,
-                summary.output_dir.display(),
-                summary.elapsed_ms,
-                summary.compiled_classes,
-                summary.total_classes
-            );
-            for app in summary.apps {
+            if !opts.quiet {
                 println!(
-                    "  - {:16} {} classes, {} resources, {} cjs modules, index.js = {:.2} KB",
-                    app.name,
-                    app.class_count,
-                    app.resource_count,
-                    app.bundled_modules,
-                    app.index_js_bytes as f64 / 1024.0
+                    "Compiled target '{}' -> {} in {:.2} ms (compiled {} / {} classes):",
+                    summary.target,
+                    summary.output_dir.display(),
+                    summary.elapsed_ms,
+                    summary.compiled_classes,
+                    summary.total_classes
                 );
+                for app in summary.apps {
+                    println!(
+                        "  - {:16} {} classes, {} resources, {} cjs modules, index.js = {:.2} KB",
+                        app.name,
+                        app.class_count,
+                        app.resource_count,
+                        app.bundled_modules,
+                        app.index_js_bytes as f64 / 1024.0
+                    );
+                }
             }
             ExitCode::SUCCESS
         }
@@ -664,27 +950,142 @@ fn run_compile(
     }
 }
 
-fn run_deploy(
-    project_dir: &Path,
-    out: &Path,
-    app_name: Option<&str>,
-    clean: bool,
-    source_maps: bool,
-) -> ExitCode {
-    match deploy_project(&DeployOptions {
-        project_dir: project_dir.to_path_buf(),
-        deploy_dir: out.to_path_buf(),
-        app_names: parse_app_names(app_name),
-        clean,
-        source_maps,
+fn is_ignored_watch_path(path: &Path) -> bool {
+    for comp in path.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if s.starts_with('.') || s == "compiled" || s == "node_modules" {
+            return true;
+        }
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if name.ends_with('~') || name.ends_with(".swp") || name.ends_with(".tmp") {
+            return true;
+        }
+    }
+    false
+}
+
+fn run_watch(mut opts: BuildOptions, watch_debug: bool) -> ExitCode {
+    let project_dir = match fs::canonicalize(&opts.project_dir) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("invalid project dir: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    opts.project_dir = project_dir.clone();
+
+    let _ = run_compile(&opts);
+    // Subsequent watch rebuilds are always incremental.
+    opts.clean = false;
+
+    let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
+    let mut watcher: RecommendedWatcher = match notify::recommended_watcher(move |res| {
+        let _ = tx.send(res);
     }) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("failed to start watcher: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut watched_count = 0usize;
+    let cfg_path = opts
+        .config_file
+        .as_ref()
+        .map(|p| {
+            if p.is_absolute() {
+                p.clone()
+            } else {
+                project_dir.join(p)
+            }
+        })
+        .unwrap_or_else(|| project_dir.join("compile.json"));
+    if cfg_path.exists() && watcher.watch(&cfg_path, RecursiveMode::NonRecursive).is_ok() {
+        watched_count += 1;
+    }
+
+    if let Ok(lib_dirs) = discover_project_libraries(&project_dir) {
+        for lib_dir in lib_dirs {
+            let manifest = lib_dir.join("Manifest.json");
+            if manifest.exists()
+                && watcher.watch(&manifest, RecursiveMode::NonRecursive).is_ok()
+            {
+                watched_count += 1;
+            }
+            for sub in [
+                "source/class",
+                "source/resource",
+                "source/translation",
+                "source/boot",
+            ] {
+                let p = lib_dir.join(sub);
+                if p.is_dir() && watcher.watch(&p, RecursiveMode::Recursive).is_ok() {
+                    watched_count += 1;
+                }
+            }
+        }
+    }
+
+    if !opts.quiet {
+        println!("Watching {watched_count} path(s) for changes (Ctrl+C to stop)...");
+    }
+
+    let debounce = Duration::from_millis(150);
+    while let Ok(res) = rx.recv() {
+        let mut changed: Vec<PathBuf> = Vec::new();
+        if let Ok(ev) = res {
+            for p in ev.paths {
+                if !is_ignored_watch_path(&p) {
+                    changed.push(p);
+                }
+            }
+        }
+        // Coalesce burst events within the debounce window.
+        let deadline = Instant::now() + debounce;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(Ok(ev)) => {
+                    for p in ev.paths {
+                        if !is_ignored_watch_path(&p) && !changed.contains(&p) {
+                            changed.push(p);
+                        }
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(_) => break,
+            }
+        }
+        if changed.is_empty() {
+            continue;
+        }
+        if watch_debug {
+            for p in &changed {
+                println!("[watch] changed: {}", p.display());
+            }
+        }
+        let _ = run_compile(&opts);
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn run_deploy(opts: &DeployOptions) -> ExitCode {
+    match deploy_project(opts) {
         Ok(summary) => {
-            println!(
-                "Deployed {} app(s) -> {} in {:.2} ms",
-                summary.apps.len(),
-                out.display(),
-                summary.elapsed_ms
-            );
+            if !opts.quiet {
+                println!(
+                    "Deployed {} app(s) -> {} in {:.2} ms",
+                    summary.apps.len(),
+                    opts.deploy_dir.display(),
+                    summary.elapsed_ms
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -721,5 +1122,27 @@ fn run_meta(project_dir: &Path) -> ExitCode {
             eprintln!("meta error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_set_env_values() {
+        let m = parse_set_env(&[
+            "qx.debug=false".to_string(),
+            "qx.debug.property.level=2".to_string(),
+            "qx.icontheme=Tango".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(m.get("qx.debug"), Some(&Value::Bool(false)));
+        assert_eq!(m.get("qx.debug.property.level"), Some(&Value::Number(2.into())));
+        assert_eq!(
+            m.get("qx.icontheme"),
+            Some(&Value::String("Tango".to_string()))
+        );
+        assert!(parse_set_env(&["no_equals".to_string()]).is_err());
     }
 }

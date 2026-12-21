@@ -7,7 +7,7 @@ use crate::class_file::{
 use crate::config::{discover_project_libraries, ApplicationConfig, CompileJson, ConfigError};
 use crate::db::{Database, DbClassInfo, ManglePrefixes};
 use crate::dep_graph::{calc_dependencies, expand_classnames};
-use crate::i18n::{load_cldr_locale, load_translations};
+use crate::i18n::{load_cldr_locale, load_required_translations, load_translations, update_po_files};
 use crate::library::{LibraryError, LibrarySymbolTable};
 use crate::minify::{minify_js, MinifyError, MinifyOptions};
 use crate::resources::{build_font_bootstrap, sync_and_collect_resources};
@@ -42,11 +42,70 @@ pub enum CompilerError {
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
     pub project_dir: PathBuf,
-    pub target: String,
-    pub app_names: Option<Vec<String>>,
+    pub config_file: Option<PathBuf>,
+    pub target: Option<String>,
     pub out_dir_override: Option<PathBuf>,
+    pub output_path_prefix: Option<PathBuf>,
+    pub locales_override: Option<Vec<String>>,
+    pub env_overrides: IndexMap<String, Value>,
+    pub app_names: Option<Vec<String>>,
+    pub app_class_override: Option<String>,
+    pub app_theme_override: Option<String>,
+    pub app_group: Option<String>,
     pub clean: bool,
+    pub erase: bool,
     pub minify: String, // "off" | "minify" | "mangle"
+    pub mangle_privates: bool,
+    pub save_unminified: bool,
+    pub save_source_in_map: bool,
+    pub source_map_relative_paths: bool,
+    pub inline_external_scripts: bool,
+    pub add_created_at: bool,
+    pub verbose_created_at: bool,
+    pub write_library_info: bool,
+    pub write_compile_info: bool,
+    pub write_all_translations: bool,
+    pub update_po_files: bool,
+    pub library_po: String, // "ignore" | "untranslated" | "all"
+    pub local_fonts: bool,
+    pub verbose: bool,
+    pub quiet: bool,
+}
+
+impl Default for BuildOptions {
+    fn default() -> Self {
+        Self {
+            project_dir: PathBuf::from("."),
+            config_file: None,
+            target: None,
+            out_dir_override: None,
+            output_path_prefix: None,
+            locales_override: None,
+            env_overrides: IndexMap::new(),
+            app_names: None,
+            app_class_override: None,
+            app_theme_override: None,
+            app_group: None,
+            clean: false,
+            erase: true,
+            minify: "mangle".to_string(),
+            mangle_privates: true,
+            save_unminified: false,
+            save_source_in_map: false,
+            source_map_relative_paths: false,
+            inline_external_scripts: false,
+            add_created_at: false,
+            verbose_created_at: false,
+            write_library_info: true,
+            write_compile_info: false,
+            write_all_translations: false,
+            update_po_files: false,
+            library_po: "ignore".to_string(),
+            local_fonts: true,
+            verbose: false,
+            quiet: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -72,9 +131,88 @@ pub struct CompileSummary {
 pub struct DeployOptions {
     pub project_dir: PathBuf,
     pub deploy_dir: PathBuf,
+    pub config_file: Option<PathBuf>,
+    pub output_path_prefix: Option<PathBuf>,
+    pub locales_override: Option<Vec<String>>,
+    pub env_overrides: IndexMap<String, Value>,
     pub app_names: Option<Vec<String>>,
+    pub app_class_override: Option<String>,
+    pub app_theme_override: Option<String>,
+    pub app_group: Option<String>,
     pub clean: bool,
+    pub erase: bool,
     pub source_maps: bool,
+    pub save_source_in_map: bool,
+    pub source_map_relative_paths: bool,
+    pub inline_external_scripts: bool,
+    pub write_compile_info: bool,
+    pub write_all_translations: bool,
+    pub local_fonts: bool,
+    pub mangle_privates: bool,
+    pub verbose: bool,
+    pub quiet: bool,
+}
+
+impl Default for DeployOptions {
+    fn default() -> Self {
+        Self {
+            project_dir: PathBuf::from("."),
+            deploy_dir: PathBuf::from("compiled/dist"),
+            config_file: None,
+            output_path_prefix: None,
+            locales_override: None,
+            env_overrides: IndexMap::new(),
+            app_names: None,
+            app_class_override: None,
+            app_theme_override: None,
+            app_group: None,
+            clean: false,
+            erase: true,
+            source_maps: false,
+            save_source_in_map: false,
+            source_map_relative_paths: false,
+            inline_external_scripts: false,
+            write_compile_info: false,
+            write_all_translations: false,
+            local_fonts: true,
+            mangle_privates: true,
+            verbose: false,
+            quiet: false,
+        }
+    }
+}
+
+fn postprocess_source_map(
+    raw_map: &str,
+    project_dir: &Path,
+    save_source_in_map: bool,
+    relative_paths: bool,
+) -> String {
+    if save_source_in_map && !relative_paths {
+        return raw_map.to_string();
+    }
+    let Ok(mut val) = serde_json::from_str::<Value>(raw_map) else {
+        return raw_map.to_string();
+    };
+    if let Some(obj) = val.as_object_mut() {
+        if !save_source_in_map {
+            obj.remove("sourcesContent");
+        }
+        if relative_paths
+            && let Some(sources) = obj.get_mut("sources").and_then(|v| v.as_array_mut())
+        {
+            let proj_str = project_dir.to_string_lossy();
+            let prefix = format!("{proj_str}/");
+            for s in sources.iter_mut() {
+                if let Some(txt) = s.as_str()
+                    && let Some(rel) = txt.strip_prefix(&prefix)
+                {
+                    *s = Value::String(rel.to_string());
+                }
+            }
+        }
+    }
+    serde_json::to_string(&val).unwrap_or_else(|_| raw_map.to_string())
 }
 
 fn find_npm_file(project_dir: &Path, rel: &str) -> Option<PathBuf> {
@@ -417,22 +555,76 @@ fn compile_wave(
 pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerError> {
     let start = Instant::now();
     let project_dir = fs::canonicalize(&opts.project_dir)?;
-    let cfg = CompileJson::load_from_dir(&project_dir)?;
+    let cfg = if let Some(cfg_path) = &opts.config_file {
+        let p = if cfg_path.is_absolute() {
+            cfg_path.clone()
+        } else {
+            project_dir.join(cfg_path)
+        };
+        CompileJson::load_from_file(&p)?
+    } else {
+        CompileJson::load_from_dir(&project_dir)?
+    };
 
-    let target_name = opts.target.as_str();
+    let target_name = opts
+        .target
+        .as_deref()
+        .or(cfg.default_target.as_deref())
+        .or_else(|| cfg.targets.first().map(|t| t.target_type.as_str()))
+        .unwrap_or("source");
     let is_build = target_name == "build";
-    let output_dir = if let Some(override_dir) = &opts.out_dir_override {
+    let base_output_dir = if let Some(override_dir) = &opts.out_dir_override {
         override_dir.clone()
     } else if let Some(t) = cfg.targets.iter().find(|t| t.target_type == target_name) {
         project_dir.join(&t.output_path)
     } else {
         project_dir.join("compiled").join(target_name)
     };
+    let output_dir = if let Some(prefix) = &opts.output_path_prefix {
+        let rel = base_output_dir
+            .strip_prefix(&project_dir)
+            .unwrap_or(base_output_dir.as_path());
+        if prefix.is_absolute() {
+            prefix.join(rel)
+        } else {
+            project_dir.join(prefix).join(rel)
+        }
+    } else {
+        base_output_dir
+    };
 
-    if opts.clean && output_dir.exists() {
+    // Build shared compile environment early so `--erase` can check env fingerprint
+    let mut base_env = default_environment_constants();
+    base_env.insert("qx.debug".to_string(), json!(!is_build));
+    for (k, v) in &cfg.environment {
+        base_env.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &opts.env_overrides {
+        base_env.insert(k.clone(), v.clone());
+    }
+    base_env.insert("qx.compiler.applicationType".to_string(), json!("browser"));
+
+    let env_fingerprint = serde_json::to_string(&json!({
+        "compilerVersion": env!("CARGO_PKG_VERSION"),
+        "target": target_name,
+        "manglePrivates": opts.mangle_privates,
+        "addCreatedAt": opts.add_created_at,
+        "env": base_env,
+    }))
+    .unwrap_or_default();
+    let fp_path = output_dir.join(".qx-rs-env.json");
+    let env_changed = opts.erase
+        && output_dir.exists()
+        && fs::read_to_string(&fp_path).ok().as_deref() != Some(env_fingerprint.as_str());
+
+    if (opts.clean || env_changed) && output_dir.exists() {
+        if env_changed && opts.verbose && !opts.quiet {
+            eprintln!("[qx-rs] environment changed; erasing {}", output_dir.display());
+        }
         let _ = fs::remove_dir_all(&output_dir);
     }
     fs::create_dir_all(&output_dir)?;
+    let _ = fs::write(&fp_path, &env_fingerprint);
 
     let lib_dirs = discover_project_libraries(&project_dir)?;
     let symbols = LibrarySymbolTable::from_library_dirs(&lib_dirs)?;
@@ -458,25 +650,28 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
                 .as_ref()
                 .is_none_or(|names| names.contains(&app.name))
         })
+        .filter(|app| {
+            opts.app_group.as_ref().is_none_or(|grp| {
+                app.group
+                    .as_ref()
+                    .is_some_and(|groups| groups.iter().any(|g| g == grp))
+            })
+        })
         .collect();
     if selected_apps.is_empty() {
         return Err(CompilerError::Other("no matching applications in compile.json".into()));
     }
 
-    // Build shared compile environment
-    let mut base_env = default_environment_constants();
-    base_env.insert("qx.debug".to_string(), json!(!is_build));
-    for (k, v) in &cfg.environment {
-        base_env.insert(k.clone(), v.clone());
-    }
-    base_env.insert("qx.compiler.applicationType".to_string(), json!("browser"));
-
     let compile_opts = CompileOptions {
         environment: base_env.clone(),
         application_types: vec!["browser".to_string()],
-        mangle_privates: PrivateMangling::Readable,
+        mangle_privates: if opts.mangle_privates {
+            PrivateMangling::Readable
+        } else {
+            PrivateMangling::Off
+        },
         ignores: Vec::new(),
-        add_created_at: false,
+        add_created_at: opts.add_created_at || opts.verbose_created_at,
         emit_code: true,
     };
 
@@ -484,11 +679,22 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
     let all_known = symbols.all_classes();
     let mut seeds = vec!["qx.core.Object".to_string()];
     for app in &selected_apps {
-        seeds.push(app.class.clone());
-        if let Some(theme) = &app.theme {
-            seeds.push(theme.clone());
+        let app_class = opts.app_class_override.as_deref().unwrap_or(&app.class);
+        let app_theme = opts.app_theme_override.as_deref().or(app.theme.as_deref());
+        seeds.push(app_class.to_string());
+        if let Some(theme) = app_theme {
+            seeds.push(theme.to_string());
         }
         seeds.extend(expand_classnames(&app.include, &all_known));
+    }
+
+    if opts.verbose && !opts.quiet {
+        eprintln!(
+            "[qx-rs] compiling target '{}' ({} app(s)) -> {}",
+            target_name,
+            selected_apps.len(),
+            output_dir.display()
+        );
     }
 
     let (compiled_classes, total_classes) =
@@ -504,7 +710,13 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
         .map(|l| l.version.clone())
         .unwrap_or_default();
     let polyfill_code = load_polyfill(&project_dir);
-    let locales: Vec<String> = if cfg.locales.is_empty() {
+    let locales: Vec<String> = if let Some(ov) = &opts.locales_override {
+        if ov.is_empty() {
+            vec!["en".to_string()]
+        } else {
+            ov.clone()
+        }
+    } else if cfg.locales.is_empty() {
         vec!["en".to_string()]
     } else {
         cfg.locales.clone()
@@ -521,23 +733,28 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
     let mut wrote_root_html = false;
 
     for app in selected_apps {
+        let app_class = opts.app_class_override.as_deref().unwrap_or(&app.class);
+        let app_theme = opts.app_theme_override.as_deref().or(app.theme.as_deref());
         let app_dir_name = app.output_path.as_deref().unwrap_or(&app.name);
         let app_out_dir = output_dir.join(app_dir_name);
         fs::create_dir_all(&app_out_dir)?;
 
         let mut app_env = base_env.clone();
-        app_env.insert("qx.application".to_string(), json!(app.class));
+        app_env.insert("qx.application".to_string(), json!(app_class));
         app_env.insert("qx.revision".to_string(), json!(""));
-        if let Some(theme) = &app.theme {
+        if let Some(theme) = app_theme {
             app_env.insert("qx.theme".to_string(), json!(theme));
         }
         for (k, v) in &app.environment {
             app_env.insert(k.clone(), v.clone());
         }
+        for (k, v) in &opts.env_overrides {
+            app_env.insert(k.clone(), v.clone());
+        }
 
         let dep_res = calc_dependencies(
-            &app.class,
-            app.theme.as_deref(),
+            app_class,
+            app_theme,
             &app.include,
             &app.exclude,
             &app_env,
@@ -557,7 +774,7 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
             &output_dir,
         );
 
-        if app.class == "qxl.apiviewer.Application" {
+        if app_class == "qxl.apiviewer.Application" {
             let api_include: Vec<String> = app_env
                 .get("qxl.apiviewer.include")
                 .and_then(|v| v.as_array())
@@ -579,7 +796,39 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
             build_apiviewer_data(&project_dir, &output_dir, &symbols, &api_include, &api_exclude)?;
         }
 
-        let translations = load_translations(&symbols, &dep_res.required_libraries, &locales);
+        let app_lib_ns = symbols
+            .get_library_from_classname(app_class)
+            .map(|l| l.namespace.as_str())
+            .or_else(|| symbols.libraries().first().map(|l| l.namespace.as_str()))
+            .unwrap_or("");
+
+        if opts.update_po_files && !app_lib_ns.is_empty() {
+            let added = update_po_files(
+                &symbols,
+                app_lib_ns,
+                &dep_res.required_libraries,
+                &locales,
+                &db.class_info,
+                &dep_res.load_order,
+                &opts.library_po,
+            )?;
+            if opts.verbose && !opts.quiet && added > 0 {
+                eprintln!("[qx-rs] updated .po files (+{added} entries) for {}", app.name);
+            }
+        }
+
+        let translations = if opts.write_all_translations {
+            load_translations(&symbols, &dep_res.required_libraries, &locales)
+        } else {
+            load_required_translations(
+                &symbols,
+                &dep_res.required_libraries,
+                app_lib_ns,
+                &locales,
+                &db.class_info,
+                &dep_res.load_order,
+            )
+        };
 
         // Bundle commonjsModules for classes in load_order
         let mut cjs_mods: Vec<String> = Vec::new();
@@ -624,12 +873,34 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
             serde_json::to_string_pretty(&pkg_data).unwrap_or_else(|_| "{}".to_string())
         );
 
-        let (uris_before, css_before) = collect_external_preloads(
+        let (raw_uris_before, css_before) = collect_external_preloads(
             &symbols,
             &dep_res.required_libraries,
             &dep_res.externals,
             &output_dir,
         )?;
+
+        let mut inlined_external_js = String::new();
+        let uris_before: Vec<String> = if opts.inline_external_scripts {
+            let mut remaining = Vec::new();
+            for uri in raw_uris_before {
+                if uri.starts_with("__external__:") {
+                    remaining.push(uri);
+                } else {
+                    let rel = uri.strip_prefix("../resource/").unwrap_or(&uri);
+                    let fpath = output_dir.join("resource").join(rel);
+                    if let Ok(content) = fs::read_to_string(&fpath) {
+                        inlined_external_js.push_str(&content);
+                        inlined_external_js.push('\n');
+                    } else {
+                        remaining.push(uri);
+                    }
+                }
+            }
+            remaining
+        } else {
+            raw_uris_before
+        };
 
         let mut env_settings = app_env.clone();
         env_settings.insert("qx.compiler".to_string(), json!(true));
@@ -640,6 +911,23 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
         env_settings.insert("qx.compiler.applicationName".to_string(), json!(app.name));
         env_settings.insert("qx.headless".to_string(), json!(false));
         env_settings.insert("qx.target.privateArtifacts".to_string(), json!(false));
+        if opts.write_library_info {
+            let mut lib_info_map = serde_json::Map::new();
+            for ns in &dep_res.required_libraries {
+                if let Some(lib) = symbols.find_library(ns) {
+                    lib_info_map.insert(
+                        ns.clone(),
+                        json!({
+                            "name": lib.name,
+                            "summary": lib.summary,
+                            "description": lib.description,
+                            "version": lib.version,
+                        }),
+                    );
+                }
+            }
+            env_settings.insert("qx.libraryInfoMap".to_string(), Value::Object(lib_info_map));
+        }
 
         let mut locale_stubs = serde_json::Map::new();
         locale_stubs.insert("C".to_string(), Value::Null);
@@ -689,7 +977,17 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
                 }
             }
 
-            let unmin = render_loader(&loader_tmpl, &map, &font_bootstrap, Some(&boot_part));
+            let mut unmin = String::with_capacity(inlined_external_js.len() + boot_part.len() + 4096);
+            if !inlined_external_js.is_empty() {
+                unmin.push_str(&inlined_external_js);
+                unmin.push('\n');
+            }
+            unmin.push_str(&render_loader(&loader_tmpl, &map, &font_bootstrap, Some(&boot_part)));
+
+            if opts.save_unminified {
+                fs::write(app_out_dir.join("index.js.unminified"), &unmin)?;
+            }
+
             let final_js = if opts.minify != "off" {
                 let mres = minify_js(
                     &unmin,
@@ -700,7 +998,13 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
                     },
                 )?;
                 if let Some(m) = mres.map {
-                    fs::write(app_out_dir.join("index.js.map"), m)?;
+                    let processed = postprocess_source_map(
+                        &m,
+                        &project_dir,
+                        opts.save_source_in_map,
+                        opts.source_map_relative_paths,
+                    );
+                    fs::write(app_out_dir.join("index.js.map"), processed)?;
                 }
                 format!("{}\n//# sourceMappingURL=index.js.map\n", mres.code)
             } else {
@@ -712,28 +1016,52 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
         } else {
             map.insert("SourceUri", json!("../transpiled/"));
             map.insert("ResourceUri", json!("../resource"));
-            let mut uris: Vec<String> = vec!["__out__:polyfill.js".to_string()];
+            let mut uris: Vec<String> = vec!["polyfill.js".to_string()];
             if has_cjs {
-                uris.push("__out__:commonjs-browserify.js".to_string());
+                uris.push("commonjs-browserify.js".to_string());
             }
-            uris.push("__out__:package-0.js".to_string());
+            uris.push("package-0.js".to_string());
             for cls in &dep_res.load_order {
-                if let Some(info) = db.class_info.get(cls)
-                    && let Some(lib_ns) = &info.library_name
-                {
-                    uris.push(format!("{lib_ns}:{}.js", cls.replace('.', "/")));
-                }
+                uris.push(format!("../transpiled/{}.js", cls.replace('.', "/")));
             }
             map.insert("Packages", json!({ "0": { "uris": uris } }));
 
             fs::write(app_out_dir.join("polyfill.js"), &polyfill_code)?;
             fs::write(app_out_dir.join("package-0.js"), &pkg_js)?;
 
-            let rendered = render_loader(&loader_tmpl, &map, &font_bootstrap, None);
+            let mut rendered = String::with_capacity(inlined_external_js.len() + 65536);
+            if !inlined_external_js.is_empty() {
+                rendered.push_str(&inlined_external_js);
+                rendered.push('\n');
+            }
+            rendered.push_str(&render_loader(&loader_tmpl, &map, &font_bootstrap, None));
             let len = rendered.len();
             fs::write(&index_js_path, rendered)?;
             len
         };
+
+        if opts.write_compile_info {
+            let resource_names: Vec<&String> = resources_map.keys().collect();
+            let compile_info = json!({
+                "appClass": app_class,
+                "libraries": dep_res.required_libraries,
+                "parts": [{
+                    "name": "boot",
+                    "classes": dep_res.load_order,
+                    "include": app.include,
+                    "exclude": app.exclude,
+                }],
+                "resources": resource_names,
+                "locales": locales,
+                "environment": env_settings,
+                "urisBefore": uris_before,
+                "cssBefore": css_before,
+            });
+            fs::write(
+                app_out_dir.join("compile-info.json"),
+                serde_json::to_string_pretty(&compile_info).unwrap_or_else(|_| "{}".to_string()),
+            )?;
+        }
 
         // Write app index.html (sync bootPath if present) and default root index.html
         let app_title = app.title.as_deref().unwrap_or("Qooxdoo Application");
@@ -842,14 +1170,45 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
 }
 
 pub fn deploy_project(opts: &DeployOptions) -> Result<CompileSummary, CompilerError> {
-    let build_out = opts.project_dir.join("compiled/build");
+    let build_out = if let Some(prefix) = &opts.output_path_prefix {
+        if prefix.is_absolute() {
+            prefix.join("compiled/build")
+        } else {
+            opts.project_dir.join(prefix).join("compiled/build")
+        }
+    } else {
+        opts.project_dir.join("compiled/build")
+    };
     let summary = compile_project(&BuildOptions {
         project_dir: opts.project_dir.clone(),
-        target: "build".to_string(),
-        app_names: opts.app_names.clone(),
+        config_file: opts.config_file.clone(),
+        target: Some("build".to_string()),
         out_dir_override: Some(build_out.clone()),
+        output_path_prefix: None,
+        locales_override: opts.locales_override.clone(),
+        env_overrides: opts.env_overrides.clone(),
+        app_names: opts.app_names.clone(),
+        app_class_override: opts.app_class_override.clone(),
+        app_theme_override: opts.app_theme_override.clone(),
+        app_group: opts.app_group.clone(),
         clean: opts.clean,
+        erase: opts.erase,
         minify: "mangle".to_string(),
+        mangle_privates: opts.mangle_privates,
+        save_unminified: false,
+        save_source_in_map: opts.save_source_in_map,
+        source_map_relative_paths: opts.source_map_relative_paths,
+        inline_external_scripts: opts.inline_external_scripts,
+        add_created_at: false,
+        verbose_created_at: false,
+        write_library_info: false,
+        write_compile_info: opts.write_compile_info,
+        write_all_translations: opts.write_all_translations,
+        update_po_files: false,
+        library_po: "ignore".to_string(),
+        local_fonts: opts.local_fonts,
+        verbose: opts.verbose,
+        quiet: opts.quiet,
     })?;
 
     if opts.clean && opts.deploy_dir.exists() {

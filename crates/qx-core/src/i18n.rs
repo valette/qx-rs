@@ -1,64 +1,181 @@
+use crate::db::DbClassInfo;
 use crate::library::LibrarySymbolTable;
 use indexmap::IndexMap;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Parses a GNU gettext `.po` file into `(msgid -> msgstr)` entries.
-pub fn parse_po_file(path: &Path) -> IndexMap<String, String> {
+#[derive(Debug, Clone, Default)]
+pub struct PoEntry {
+    pub msgid: String,
+    pub msgid_plural: Option<String>,
+    pub msgstr: String,
+    pub msgstr_plural: Vec<String>,
+    pub comments: Vec<String>,
+    pub references: Vec<String>,
+}
+
+/// Parses a GNU gettext `.po` file preserving all entries (including empty/untranslated ones).
+pub fn parse_po_entries(path: &Path) -> IndexMap<String, PoEntry> {
     let mut map = IndexMap::new();
     let Ok(content) = fs::read_to_string(path) else {
         return map;
     };
 
-    let mut msgid = String::new();
-    let mut msgstr = String::new();
-    let mut current: Option<&str> = None;
+    let mut cur = PoEntry::default();
+    let mut field: Option<String> = None;
+    let mut has_msgid = false;
 
-    let flush = |msgid: &mut String, msgstr: &mut String, map: &mut IndexMap<String, String>| {
-        if !msgstr.is_empty() {
-            map.insert(std::mem::take(msgid), std::mem::take(msgstr));
+    let flush = |cur: &mut PoEntry, has_msgid: &mut bool, map: &mut IndexMap<String, PoEntry>| {
+        if *has_msgid {
+            let entry = std::mem::take(cur);
+            map.insert(entry.msgid.clone(), entry);
+            *has_msgid = false;
         } else {
-            msgid.clear();
-            msgstr.clear();
+            *cur = PoEntry::default();
         }
     };
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
-            flush(&mut msgid, &mut msgstr, &mut map);
-            current = None;
+            flush(&mut cur, &mut has_msgid, &mut map);
+            field = None;
+            continue;
+        }
+        if let Some(r) = line.strip_prefix("#:") {
+            cur.references.push(r.trim().to_string());
             continue;
         }
         if line.starts_with('#') {
+            cur.comments.push(line.to_string());
             continue;
         }
-        if let Some(rest) = line.strip_prefix("msgid ") {
-            if current == Some("msgstr") {
-                flush(&mut msgid, &mut msgstr, &mut map);
+        if let Some(rest) = line.strip_prefix("msgid_plural ") {
+            let val = unescape_po_str(rest);
+            cur.msgid_plural = Some(val);
+            field = Some("msgid_plural".to_string());
+        } else if let Some(rest) = line.strip_prefix("msgid ") {
+            if field.as_deref().is_some_and(|f| f.starts_with("msgstr")) {
+                flush(&mut cur, &mut has_msgid, &mut map);
             }
-            current = Some("msgid");
-            msgid.push_str(&unescape_po_str(rest));
+            has_msgid = true;
+            cur.msgid.push_str(&unescape_po_str(rest));
+            field = Some("msgid".to_string());
         } else if let Some(rest) = line.strip_prefix("msgstr ") {
-            current = Some("msgstr");
-            msgstr.push_str(&unescape_po_str(rest));
-        } else if let Some(rest) = line.strip_prefix("msgstr[0] ") {
-            current = Some("msgstr");
-            msgstr.push_str(&unescape_po_str(rest));
+            cur.msgstr.push_str(&unescape_po_str(rest));
+            field = Some("msgstr".to_string());
+        } else if let Some(rest) = line.strip_prefix("msgstr[")
+            && let Some((idx_str, val_str)) = rest.split_once("] ")
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            while cur.msgstr_plural.len() <= idx {
+                cur.msgstr_plural.push(String::new());
+            }
+            cur.msgstr_plural[idx].push_str(&unescape_po_str(val_str));
+            if idx == 0 && cur.msgstr.is_empty() {
+                cur.msgstr = cur.msgstr_plural[0].clone();
+            }
+            field = Some(format!("msgstr[{idx}]"));
         } else if line.starts_with('"') && line.ends_with('"') {
             let val = unescape_po_str(line);
-            match current {
-                Some("msgid") => msgid.push_str(&val),
-                Some("msgstr") => msgstr.push_str(&val),
+            match field.as_deref() {
+                Some("msgid") => cur.msgid.push_str(&val),
+                Some("msgid_plural") => {
+                    cur.msgid_plural.get_or_insert_with(String::new).push_str(&val);
+                }
+                Some("msgstr") => cur.msgstr.push_str(&val),
+                Some(f) if f.starts_with("msgstr[") => {
+                    if let Some(idx_s) = f.strip_prefix("msgstr[").and_then(|s| s.strip_suffix(']'))
+                        && let Ok(idx) = idx_s.parse::<usize>()
+                    {
+                        while cur.msgstr_plural.len() <= idx {
+                            cur.msgstr_plural.push(String::new());
+                        }
+                        cur.msgstr_plural[idx].push_str(&val);
+                        if idx == 0 {
+                            cur.msgstr.push_str(&val);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
     }
-    flush(&mut msgid, &mut msgstr, &mut map);
+    flush(&mut cur, &mut has_msgid, &mut map);
     map
+}
+
+/// Parses a GNU gettext `.po` file into `(msgid -> msgstr)` entries (non-empty only).
+pub fn parse_po_file(path: &Path) -> IndexMap<String, String> {
+    parse_po_entries(path)
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let s = if !v.msgstr.is_empty() {
+                v.msgstr
+            } else {
+                v.msgstr_plural.into_iter().next().unwrap_or_default()
+            };
+            if !s.is_empty() {
+                Some((k, s))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn escape_po_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn write_po_entries(path: &Path, entries: &IndexMap<String, PoEntry>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out = String::new();
+    for (i, entry) in entries.values().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        for c in &entry.comments {
+            out.push_str(c);
+            out.push('\n');
+        }
+        for r in &entry.references {
+            out.push_str("#: ");
+            out.push_str(r);
+            out.push('\n');
+        }
+        out.push_str(&format!("msgid \"{}\"\n", escape_po_str(&entry.msgid)));
+        if let Some(pl) = &entry.msgid_plural {
+            out.push_str(&format!("msgid_plural \"{}\"\n", escape_po_str(pl)));
+            let p0 = entry.msgstr_plural.first().map(String::as_str).unwrap_or("");
+            let p1 = entry.msgstr_plural.get(1).map(String::as_str).unwrap_or("");
+            out.push_str(&format!("msgstr[0] \"{}\"\n", escape_po_str(p0)));
+            out.push_str(&format!("msgstr[1] \"{}\"\n", escape_po_str(p1)));
+            for (idx, val) in entry.msgstr_plural.iter().enumerate().skip(2) {
+                out.push_str(&format!("msgstr[{idx}] \"{}\"\n", escape_po_str(val)));
+            }
+        } else {
+            out.push_str(&format!("msgstr \"{}\"\n", escape_po_str(&entry.msgstr)));
+        }
+    }
+    fs::write(path, out)
 }
 
 fn unescape_po_str(quoted: &str) -> String {
@@ -116,6 +233,192 @@ pub fn load_translations(
         }
     }
     all
+}
+
+/// Loads only translation strings actually referenced by classes in `load_order`
+/// (plus the empty `""` PO header), matching `Target.js:_writeRequiredTranslations`.
+pub fn load_required_translations(
+    symbols: &LibrarySymbolTable,
+    required_libraries: &[String],
+    app_lib_ns: &str,
+    locales: &[String],
+    class_info: &IndexMap<String, DbClassInfo>,
+    load_order: &[String],
+) -> IndexMap<String, IndexMap<String, String>> {
+    let mut all = IndexMap::new();
+    for locale in locales {
+        let mut per_lib: IndexMap<String, IndexMap<String, String>> = IndexMap::new();
+        let mut merged = IndexMap::new();
+        for lib_ns in required_libraries {
+            if let Some(lib) = symbols.find_library(lib_ns) {
+                let po_path = lib
+                    .root_dir
+                    .join(&lib.translation_path)
+                    .join(format!("{locale}.po"));
+                if po_path.is_file() {
+                    let parsed = parse_po_file(&po_path);
+                    if let Some(hdr) = parsed.get("") {
+                        merged.insert(String::new(), hdr.clone());
+                    }
+                    per_lib.insert(lib_ns.clone(), parsed);
+                }
+            }
+        }
+
+        for cls in load_order {
+            let Some(info) = class_info.get(cls) else {
+                continue;
+            };
+            let Some(trans_list) = &info.translations else {
+                continue;
+            };
+            for t in trans_list {
+                let Some(msgid) = t.get("msgid").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if let Some(val) = per_lib.get(app_lib_ns).and_then(|m| m.get(msgid)) {
+                    merged.insert(msgid.to_string(), val.clone());
+                } else if let Some(lib_ns) = info.library_name.as_deref()
+                    && lib_ns != app_lib_ns
+                    && let Some(val) = per_lib.get(lib_ns).and_then(|m| m.get(msgid))
+                {
+                    merged.insert(msgid.to_string(), val.clone());
+                }
+            }
+        }
+
+        if !merged.is_empty() {
+            all.insert(locale.clone(), merged);
+        }
+    }
+    all
+}
+
+/// Updates `.po` files in `app_lib_ns` (and optionally libraries per `library_po_policy`:
+/// `"ignore"` | `"untranslated"` | `"all"`) with missing `msgid`s discovered in `load_order`.
+pub fn update_po_files(
+    symbols: &LibrarySymbolTable,
+    app_lib_ns: &str,
+    required_libraries: &[String],
+    locales: &[String],
+    class_info: &IndexMap<String, DbClassInfo>,
+    load_order: &[String],
+    library_po_policy: &str,
+) -> std::io::Result<usize> {
+    let mut updated_count = 0usize;
+    let Some(app_lib) = symbols.find_library(app_lib_ns) else {
+        return Ok(0);
+    };
+
+    for locale in locales {
+        let mut lib_maps: IndexMap<String, IndexMap<String, PoEntry>> = IndexMap::new();
+        for lib_ns in required_libraries {
+            if let Some(lib) = symbols.find_library(lib_ns) {
+                let po_path = lib
+                    .root_dir
+                    .join(&lib.translation_path)
+                    .join(format!("{locale}.po"));
+                lib_maps.insert(lib_ns.clone(), parse_po_entries(&po_path));
+            }
+        }
+
+        let app_po_path = app_lib
+            .root_dir
+            .join(&app_lib.translation_path)
+            .join(format!("{locale}.po"));
+        let mut app_entries = lib_maps.shift_remove(app_lib_ns).unwrap_or_default();
+        let mut changed = false;
+
+        if !app_entries.contains_key("") {
+            app_entries.insert(
+                String::new(),
+                PoEntry {
+                    msgid: String::new(),
+                    msgstr: "Project-Id-Version: 1.0\nMIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n".to_string(),
+                    ..Default::default()
+                },
+            );
+            changed = true;
+        }
+
+        let mut seen_refs: HashSet<(String, String)> = HashSet::new();
+        for cls in load_order {
+            let Some(info) = class_info.get(cls) else {
+                continue;
+            };
+            let lib_ns = info.library_name.as_deref().unwrap_or(app_lib_ns);
+            let is_app = lib_ns == app_lib_ns;
+            if !is_app && library_po_policy == "ignore" {
+                continue;
+            }
+            let Some(trans_list) = &info.translations else {
+                continue;
+            };
+            for t in trans_list {
+                let Some(msgid) = t.get("msgid").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if !is_app
+                    && library_po_policy == "untranslated"
+                    && lib_maps
+                        .get(lib_ns)
+                        .and_then(|m| m.get(msgid))
+                        .is_some_and(|e| !e.msgstr.is_empty())
+                {
+                    continue;
+                }
+                let line_no = t.get("lineNo").and_then(|v| v.as_u64()).unwrap_or(0);
+                let ref_str = if line_no > 0 {
+                    format!("{}.js:{line_no}", cls.replace('.', "/"))
+                } else {
+                    format!("{}.js", cls.replace('.', "/"))
+                };
+                if let Some(existing) = app_entries.get_mut(msgid) {
+                    if !existing.references.contains(&ref_str)
+                        && seen_refs.insert((msgid.to_string(), ref_str.clone()))
+                    {
+                        existing.references.push(ref_str);
+                        changed = true;
+                    }
+                    continue;
+                }
+                let mut comments = Vec::new();
+                if let Some(c) = t.get("comment").and_then(|v| v.as_str())
+                    && !c.is_empty()
+                {
+                    comments.push(format!("#. {c}"));
+                }
+                let msgid_plural = t
+                    .get("msgid_plural")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let msgstr_plural = if msgid_plural.is_some() {
+                    vec![String::new(), String::new()]
+                } else {
+                    Vec::new()
+                };
+                app_entries.insert(
+                    msgid.to_string(),
+                    PoEntry {
+                        msgid: msgid.to_string(),
+                        msgid_plural,
+                        msgstr: String::new(),
+                        msgstr_plural,
+                        comments,
+                        references: vec![ref_str],
+                    },
+                );
+                changed = true;
+                updated_count += 1;
+            }
+        }
+
+        if changed {
+            write_po_entries(&app_po_path, &app_entries)?;
+        }
+    }
+
+    Ok(updated_count)
 }
 
 fn find_cldr_xml(project_dir: &Path, locale: &str) -> Option<PathBuf> {
@@ -290,4 +593,110 @@ pub fn load_cldr_locale(project_dir: &Path, locale: &str) -> Value {
     }
 
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::Library;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_project(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx_i18n_{tag}_{nanos}"));
+        fs::create_dir_all(dir.join("source/class/demo")).unwrap();
+        fs::create_dir_all(dir.join("source/translation")).unwrap();
+        fs::write(
+            dir.join("Manifest.json"),
+            r#"{"info":{"name":"demo","version":"1.0.0"},"provides":{"namespace":"demo","class":"source/class","translation":"source/translation"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("lib/source/class/ext")).unwrap();
+        fs::create_dir_all(dir.join("lib/source/translation")).unwrap();
+        fs::write(
+            dir.join("lib/Manifest.json"),
+            r#"{"info":{"name":"ext","version":"1.0.0"},"provides":{"namespace":"ext","class":"source/class","translation":"source/translation"}}"#,
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn required_translations_and_po_update_policies() {
+        let dir = make_temp_project("po");
+        let app_po = dir.join("source/translation/fr.po");
+        fs::write(
+            &app_po,
+            "msgid \"\"\nmsgstr \"Content-Type: text/plain; charset=utf-8\\n\"\n\nmsgid \"Hello\"\nmsgstr \"Bonjour\"\n\nmsgid \"Unused\"\nmsgstr \"Inutilise\"\n",
+        )
+        .unwrap();
+        let lib_po = dir.join("lib/source/translation/fr.po");
+        fs::write(
+            &lib_po,
+            "msgid \"LibDone\"\nmsgstr \"Fait\"\n\nmsgid \"LibTodo\"\nmsgstr \"\"\n",
+        )
+        .unwrap();
+
+        let _ = Library::load_manifest(&dir).unwrap();
+        let symbols = LibrarySymbolTable::from_library_dirs(&[dir.clone(), dir.join("lib")]).unwrap();
+
+        let mut class_info = IndexMap::new();
+        class_info.insert(
+            "demo.App".to_string(),
+            DbClassInfo {
+                library_name: Some("demo".to_string()),
+                translations: Some(vec![
+                    json!({ "msgid": "Hello", "lineNo": 10 }),
+                    json!({ "msgid": "NewKey", "lineNo": 12 }),
+                ]),
+                ..Default::default()
+            },
+        );
+        class_info.insert(
+            "ext.Widget".to_string(),
+            DbClassInfo {
+                library_name: Some("ext".to_string()),
+                translations: Some(vec![
+                    json!({ "msgid": "LibDone", "lineNo": 5 }),
+                    json!({ "msgid": "LibTodo", "lineNo": 8 }),
+                ]),
+                ..Default::default()
+            },
+        );
+
+        let req_libs = vec!["demo".to_string(), "ext".to_string()];
+        let load_order = vec!["demo.App".to_string(), "ext.Widget".to_string()];
+        let locales = vec!["fr".to_string()];
+
+        let req = load_required_translations(&symbols, &req_libs, "demo", &locales, &class_info, &load_order);
+        let fr = req.get("fr").unwrap();
+        assert_eq!(fr.get("Hello").map(String::as_str), Some("Bonjour"));
+        assert_eq!(fr.get("LibDone").map(String::as_str), Some("Fait"));
+        assert!(!fr.contains_key("Unused"));
+        assert!(fr.contains_key(""));
+
+        let added = update_po_files(&symbols, "demo", &req_libs, &locales, &class_info, &load_order, "ignore").unwrap();
+        assert_eq!(added, 1);
+        let parsed = parse_po_entries(&app_po);
+        assert_eq!(parsed.get("Hello").unwrap().msgstr, "Bonjour");
+        assert!(parsed.contains_key("NewKey"));
+        assert!(!parsed.contains_key("LibTodo"));
+        assert!(!parsed.contains_key("LibDone"));
+
+        let added2 = update_po_files(&symbols, "demo", &req_libs, &locales, &class_info, &load_order, "untranslated").unwrap();
+        assert_eq!(added2, 1);
+        let parsed2 = parse_po_entries(&app_po);
+        assert!(parsed2.contains_key("LibTodo"));
+        assert!(!parsed2.contains_key("LibDone"));
+
+        let added3 = update_po_files(&symbols, "demo", &req_libs, &locales, &class_info, &load_order, "all").unwrap();
+        assert_eq!(added3, 1);
+        let parsed3 = parse_po_entries(&app_po);
+        assert!(parsed3.contains_key("LibDone"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

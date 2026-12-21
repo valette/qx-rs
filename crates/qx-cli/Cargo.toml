@@ -7,5 +7,6 @@ license.workspace = true
 [dependencies]
 clap.workspace = true
 indexmap.workspace = true
+notify.workspace = true
 qx-core = { path = "../qx-core" }
 serde_json.workspace = true

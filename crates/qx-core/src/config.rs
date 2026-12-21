@@ -120,9 +120,12 @@ pub struct ApplicationConfig {
     pub class: String,
     #[serde(default)]
     pub theme: Option<String>,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub group: Option<Vec<String>>,
     #[serde(rename = "type", default)]
     pub app_type: Option<String>,
     #[serde(rename = "bootPath", default)]

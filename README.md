@@ -1,0 +1,141 @@
+# qx-rs
+
+A fast, standalone **Rust compiler** for Qooxdoo 7.9.4 projects (`compile`, `deploy`, and `meta`).
+
+`qx-rs` focuses strictly on compilation, bundling, minification, API metadata generation, and deployment — eliminating Node.js/Babel/Terser/Browserify overhead during builds. For non-compiler commands (`qx pkg`, `qx serve`, `qx test`, `qx lint`, `qx migrate`, `qx create`), continue using the standard `qx` CLI.
+
+---
+
+## Architecture
+
+| Crate | Purpose |
+| :--- | :--- |
+| `crates/qx-core` | Pure-Rust compiler engine (no Node/N-API deps): library/manifest scanner (`json5`), `oxc` AST env-folding + Qooxdoo rewriter (`rayon` parallel), dependency graph solver, `rolldown` CommonJS/ESM bundler, `imagesize` resource sync, `.po` + CLDR (`quick-xml`) i18n, `MetaDatabase` + native `qxl.apiviewer` generator, boot loader emitter, `oxc_minifier`, and `deploy`. |
+| `crates/qx-cli` | Standalone `qx-cli` binary (`clap` + `notify` watcher). |
+| `crates/qx-napi` | Optional thin `napi-rs` bridge used during the Stage B hybrid migration (`desk-ui/compile.js`). |
+
+Key Rust dependencies: `oxc` (`=0.158.0`), `rolldown` (`=1.3.2`), `rayon`, `indexmap`, `imagesize`, `quick-xml`, `json5`, `notify` (`7`).
+
+---
+
+## Building
+
+```bash
+cd qx-rs
+cargo build --release --workspace
+```
+
+The standalone binary is produced at `target/release/qx-cli`.
+
+Run the test suite:
+
+```bash
+cargo test --workspace
+```
+
+---
+
+## Quick Start
+
+From inside a Qooxdoo project directory (such as `desk-ui/`), `project_dir` defaults to `.`:
+
+```bash
+# Development source build (uses compile.json's defaultTarget)
+qx-cli compile
+
+# Watch mode (incremental rebuilds on save with 150 ms debounce)
+qx-cli compile --target source --watch
+
+# Production minified build
+qx-cli compile --target build --clean
+
+# Production build + deploy with source maps (replaces `qx deploy --source-maps --clean --out compiled/dist`)
+qx-cli deploy --source-maps --clean --out compiled/dist
+
+# Generate compiled/meta/*.json and compiled/meta/db.json only
+qx-cli meta
+```
+
+---
+
+## Measured Benchmarks (`desk-ui`, Qooxdoo 7.9.4)
+
+| Command | Stock `qx` (Node/Babel/Terser/Browserify) | `qx-rs` (Rust) |
+| :--- | :---: | :---: |
+| Clean `--target source` (2 apps + `apidata/`) | ~45–60 s | **~2.5 s** |
+| Clean `deploy` (`build` + `dist` + `apidata/` + source maps) | ~100 s | **~4.5 s** |
+| Class analysis only (1,544 classes, parallel `oxc`) | ~20 s | **~0.32 s** |
+
+---
+
+## Supported CLI Options
+
+### `qx-cli compile [project_dir]`
+
+| Option | Short | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `--config-file <path>` | `-c` | `compile.json` | Alternate config file path |
+| `--target <source\|build>` | `-t` | `compile.json` `defaultTarget` | Target type |
+| `--output-path-prefix <dir>` | — | none | Prefix applied to target output directory |
+| `--locale <loc>` | `-l` | `compile.json` `locales` | Repeatable locale override |
+| `--set-env <key=val>` | — | none | Repeatable environment override (`true`/`false`/number/string) |
+| `--app-name <names>` | — | all | Comma-separated application name filter |
+| `--app-class <class>` | — | from config | Override application class |
+| `--app-theme <class>` | — | from config | Override application theme class |
+| `--app-group <group>` | — | all | Compile only applications in this group |
+| `--watch` | `-w` | `false` | Watch source files and recompile incrementally |
+| `--watch-debug` | — | `false` | Log changed paths triggering watch rebuilds |
+| `--clean` | `-D` | `false` | Delete target output directory before compiling |
+| `--erase <bool>` | `-e` | `true` | Auto-erase output dir when env or compiler version changes |
+| `--minify <mode>` | `-m` | `mangle` | Build target minification: `off`, `minify`, `mangle` |
+| `--mangle-privates <bool>` | — | `true` | Mangle private identifiers (`__foo`) |
+| `--save-unminified` | `-u` | `false` | Save `index.js.unminified` (build target only) |
+| `--save-source-in-map` | — | `false` | Keep `sourcesContent` in source maps |
+| `--source-map-relative-paths` | — | `false` | Make source map `sources` paths relative to project dir |
+| `--inline-external-scripts` | — | `false` | Inline local `urisBefore` scripts (e.g. `jszip.js`) into `index.js` |
+| `--add-created-at` | — | `false` | Inject `qx.$$createdAt` metadata on objects |
+| `--verbose-created-at` | — | `false` | Include stack traces in `qx.$$createdAt` |
+| `--write-library-info <bool>` | `-I` | `true` | Emit `qx.libraryInfoMap` in `EnvSettings` |
+| `--write-compile-info` | — | `false` | Write `<app>/compile-info.json` summary |
+| `--write-all-translations` | — | `false` | Emit all `.po` entries instead of only referenced `msgid`s |
+| `--update-po-files` | — | `false` | Update app `.po` files with newly discovered `msgid`s |
+| `--library-po <policy>` | — | `ignore` | Library translation policy: `ignore`, `untranslated`, `all` |
+| `--local-fonts <bool>` | — | `true` | Prefer local font files over CDNs |
+| `--verbose` | `-v` | `false` | Enable verbose progress logging |
+| `--quiet` | `-q` | `false` | Suppress normal progress output |
+
+### `qx-cli deploy [project_dir] --out <dir>`
+
+Supports `--out` (`-o`), `--source-maps` (`-m`), `--clean` (`-D`), `--erase` (`-e`), `--config-file` (`-c`), `--output-path-prefix`, `--locale` (`-l`), `--set-env`, `--app-name`, `--app-class`, `--app-theme`, `--app-group`, `--save-source-in-map`, `--source-map-relative-paths`, `--inline-external-scripts`, `--mangle-privates`, `--write-compile-info`, `--write-all-translations`, `--local-fonts`, `--verbose` (`-v`), and `--quiet` (`-q`).
+
+> Note: `compile` uses `-u` for `--save-unminified` (no short flag on `--update-po-files`) and `-m` for `--minify`. `deploy` uses `-m` for `--source-maps` (matching `qx deploy`).
+
+---
+
+## Missing / Candidate Future Options
+
+The following `qx` flags and commands are **intentionally not implemented yet** and are candidates for future versions:
+
+### Unimplemented `qx compile` / `qx deploy` Flags
+- `--download` (`-d`) — automatic package downloading (use `qx pkg install`).
+- `--typescript` (`-T`) — `qooxdoo.d.ts` TypeScript declaration writer.
+- `--minify beautify` — formatted JS output (`--minify off` leaves unminified output).
+- `--bundling` (`-b`) — disabling/customizing bundle splitting (all code currently emits into boot package `0`).
+- `--warn-as-error` (`-E`) / `--force` (`-F`) — warning/error policy toggles.
+- `--feedback` (`-f`) — terminal gauge progress bar.
+- `--machine-readable` (`-M`) — structured JSON diagnostic output.
+- `--colorize` — ANSI color toggle.
+- Custom JS `compile.js` plugin hooks (`qxl.apiviewer` is implemented natively in Rust; arbitrary third-party Node `compile.js` scripts are not executed).
+
+### Non-Compiler `qx` Commands (use `qx`)
+- `qx pkg` (`update`, `install`, `upgrade`)
+- `qx serve` (dev HTTP server)
+- `qx test`, `qx lint`, `qx migrate`, `qx create`
+
+---
+
+## Known Notes
+
+- **Duplicate `three.js` warning**: When bundling `desk-ui`, `THREE.WARNING: Multiple instances of Three.js being imported.` appears in the browser console because both `three` CJS and `three.module.js`/`three.core.js` ESM are resolved into the bundle. Tracked separately as a candidate bundler/upstream investigation rather than a blocker for `qx-rs`.
+- **`unload` permissions policy message**: Logged by Qooxdoo 7.9.4's own `qx.event.handler.Window._initWindowObserver` in modern Chrome.
+- **`com/package.html` and `qxl/package.html` 404s in `apiviewer`**: Upstream `UploadMgr` (`com`) and `qxl.dialog`/`qxl.apiviewer` (`qxl`) do not ship top-level `__init__.js` files, matching stock Qooxdoo `CreateClassDb.js` behavior.
