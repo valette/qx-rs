@@ -242,8 +242,17 @@ def prepare_project(
             print(f"  [{compiler}] npm install FAILED for {proj.name}: {res.error_tail}")
             return None
 
-        # Ensure qx_packages/ exists for projects that declare packages in qx-lock.json.
-        if dry_run or (work_dir / "qx-lock.json").is_file():
+        # Ensure qx_packages/ and qx-lock.json exist before timed builds.
+        # Many repos (like desk-ui) gitignore qx-lock.json and only declare deps in Manifest.json.
+        if dry_run or (work_dir / "qx-lock.json").is_file() or (work_dir / "Manifest.json").is_file():
+            print(f"  [{compiler}] npx qx pkg update ({proj.name})...")
+            run_cmd(
+                ["npx", "--no-install", "qx", "pkg", "update"],
+                cwd=work_dir,
+                log_file=logs_dir / compiler / proj.name / "qx-pkg-update.log",
+                dry_run=dry_run,
+                timeout=timeout,
+            )
             print(f"  [{compiler}] npx qx pkg install ({proj.name})...")
             res = run_cmd(
                 ["npx", "--no-install", "qx", "pkg", "install"],
