@@ -1,0 +1,13 @@
+{
+  "name": "qx-rs-linux-x64-gnu",
+  "version": "0.1.0",
+  "description": "Linux x64 GNU binary for qx-rs",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/valette/qx-rs.git"
+  },
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "files": ["bin/qx-rs"]
+}

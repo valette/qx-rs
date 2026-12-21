@@ -1,0 +1,39 @@
+{
+  "name": "qx-rs",
+  "version": "0.1.0",
+  "description": "Fast standalone Rust compiler for Qooxdoo 7.9.4 projects (compile, deploy, meta)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/valette/qx-rs.git"
+  },
+  "homepage": "https://github.com/valette/qx-rs",
+  "bugs": {
+    "url": "https://github.com/valette/qx-rs/issues"
+  },
+  "keywords": [
+    "qooxdoo",
+    "compiler",
+    "rust",
+    "oxc",
+    "rolldown",
+    "bundler",
+    "minifier"
+  ],
+  "bin": {
+    "qx-rs": "bin/qx-rs.js"
+  },
+  "files": [
+    "bin/qx-rs.js"
+  ],
+  "engines": {
+    "node": ">=16"
+  },
+  "optionalDependencies": {
+    "qx-rs-linux-x64-gnu": "0.1.0",
+    "qx-rs-linux-arm64-gnu": "0.1.0",
+    "qx-rs-darwin-x64": "0.1.0",
+    "qx-rs-darwin-arm64": "0.1.0",
+    "qx-rs-win32-x64": "0.1.0"
+  }
+}

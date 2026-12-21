@@ -17,7 +17,18 @@ Key Rust dependencies: `oxc` (`=0.158.0`), `rolldown` (`=1.3.2`), `rayon`, `inde
 
 ---
 
-## Building
+## Installation
+
+### Via npm (prebuilt binary)
+
+```bash
+npm install -D qx-rs
+npx qx-rs --version
+```
+
+Prebuilt binaries are published for Linux (`x64`, `arm64`), macOS (`x64`, `arm64`), and Windows (`x64`) via optional platform packages (`qx-rs-*`). You can also override the binary path with `QX_RS_BIN=/path/to/qx-rs`.
+
+### Building from source
 
 ```bash
 cd qx-rs
@@ -31,6 +42,17 @@ Run the test suite:
 ```bash
 cargo test --workspace
 ```
+
+### Publishing a release
+
+Add an `NPM_TOKEN` repository secret in GitHub Settings → Secrets and variables → Actions, then push a version tag:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds all 5 platform targets and publishes the platform packages followed by `qx-rs`.
 
 ---
 

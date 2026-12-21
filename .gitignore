@@ -6,3 +6,4 @@ node_modules
 /bench/logs/
 /bench/results.json
 /bench/results.md
+/npm/qx-rs-*/bin/

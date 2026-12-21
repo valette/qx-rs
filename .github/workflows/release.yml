@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish packages to npm"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.pkg }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            pkg: qx-rs-linux-x64-gnu
+            bin: qx-rs
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            pkg: qx-rs-linux-arm64-gnu
+            bin: qx-rs
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            pkg: qx-rs-darwin-x64
+            bin: qx-rs
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            pkg: qx-rs-darwin-arm64
+            bin: qx-rs
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            pkg: qx-rs-win32-x64
+            bin: qx-rs.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --bin qx-rs --target ${{ matrix.target }}
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.pkg }}
+          path: target/${{ matrix.target }}/release/${{ matrix.bin }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Stage binaries into npm packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pkg in qx-rs-linux-x64-gnu qx-rs-linux-arm64-gnu qx-rs-darwin-x64 qx-rs-darwin-arm64; do
+            mkdir -p "npm/${pkg}/bin"
+            cp "artifacts/${pkg}/qx-rs" "npm/${pkg}/bin/qx-rs"
+            chmod +x "npm/${pkg}/bin/qx-rs"
+          done
+          mkdir -p "npm/qx-rs-win32-x64/bin"
+          cp "artifacts/qx-rs-win32-x64/qx-rs.exe" "npm/qx-rs-win32-x64/bin/qx-rs.exe"
+
+      - name: Sync npm package versions from git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "Setting npm package versions to ${VERSION}"
+          node -e '
+            const fs = require("fs");
+            const ver = process.argv[1];
+            const pkgs = [
+              "qx-rs",
+              "qx-rs-linux-x64-gnu",
+              "qx-rs-linux-arm64-gnu",
+              "qx-rs-darwin-x64",
+              "qx-rs-darwin-arm64",
+              "qx-rs-win32-x64",
+            ];
+            for (const p of pkgs) {
+              const f = `npm/${p}/package.json`;
+              const j = JSON.parse(fs.readFileSync(f, "utf8"));
+              j.version = ver;
+              if (j.optionalDependencies) {
+                for (const k of Object.keys(j.optionalDependencies)) {
+                  j.optionalDependencies[k] = ver;
+                }
+              }
+              fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n");
+            }
+          ' "${VERSION}"
+
+      - name: Publish platform packages and wrapper
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pkg in qx-rs-linux-x64-gnu qx-rs-linux-arm64-gnu qx-rs-darwin-x64 qx-rs-darwin-arm64 qx-rs-win32-x64 qx-rs; do
+            echo "Publishing ${pkg}..."
+            (cd "npm/${pkg}" && npm publish --access public)
+          done
