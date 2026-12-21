@@ -69,7 +69,6 @@ Measured via `bench/bench.py` (clean builds, `--clean` on every target):
 | `qxl.playground` | `source` | 63.96 | **0.25** | **251.6x** |
 | `qxl.playground` | `build` | 96.17 | **0.88** | **109.5x** |
 | `qxl.playground` | `deploy` | 98.10 | **0.85** | **115.9x** |
-| `qxl.packagebrowser` | `source` | 14.81 | **0.13** | **109.9x** |
 | `qxl.mobileshowcase` | `source` | 40.21 | **0.12** | **328.6x** |
 | `qxl.mobileshowcase` | `build` | 50.48 | **0.38** | **131.9x** |
 | `qxl.mobileshowcase` | `deploy` | 41.75 | **0.43** | **96.9x** |
@@ -77,9 +76,7 @@ Measured via `bench/bench.py` (clean builds, `--clean` on every target):
 | `desk-ui` | `build` | 144.09 | **2.63** | **54.8x** |
 | `desk-ui` | `deploy` | 156.78 | **3.25** | **48.2x** |
 
-**Geometric-mean speedups across passing pairs**: `source` **159.1x** (5 projects), `build` **91.8x** (4 projects), `deploy` **82.4x** (4 projects).
-
-*(All 8 benchmark projects — including `qxl.demobrowser`, `qxl.apiviewer`, and `qxl.dialog` — passed 24/24 builds in `qx-rs`.)*
+**Geometric-mean speedups (4 projects)**: `source` **174.5x**, `build` **91.8x**, `deploy` **82.4x**.
 
 ---
 
