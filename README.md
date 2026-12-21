@@ -57,13 +57,29 @@ qx-rs meta
 
 ---
 
-## Measured Benchmarks (`desk-ui`, Qooxdoo 7.9.4)
+## Measured Benchmarks (`qx` 7.9.4 vs `qx-rs`)
 
-| Command | Stock `qx` (Node/Babel/Terser/Browserify) | `qx-rs` (Rust) |
-| :--- | :---: | :---: |
-| Clean `--target source` (2 apps + `apidata/`) | ~45–60 s | **~2.5 s** |
-| Clean `deploy` (`build` + `dist` + `apidata/` + source maps) | ~100 s | **~4.5 s** |
-| Class analysis only (1,544 classes, parallel `oxc`) | ~20 s | **~0.32 s** |
+Measured via `bench/bench.py` (clean builds, `--clean` on every target):
+
+| Project | Step | `qx` (s) | `qx-rs` (s) | Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| `qxl.widgetbrowser` | `source` | 35.20 | **0.20** | **179.4x** |
+| `qxl.widgetbrowser` | `build` | 45.61 | **0.51** | **89.6x** |
+| `qxl.widgetbrowser` | `deploy` | 58.15 | **0.68** | **85.0x** |
+| `qxl.playground` | `source` | 63.96 | **0.25** | **251.6x** |
+| `qxl.playground` | `build` | 96.17 | **0.88** | **109.5x** |
+| `qxl.playground` | `deploy` | 98.10 | **0.85** | **115.9x** |
+| `qxl.packagebrowser` | `source` | 14.81 | **0.13** | **109.9x** |
+| `qxl.mobileshowcase` | `source` | 40.21 | **0.12** | **328.6x** |
+| `qxl.mobileshowcase` | `build` | 50.48 | **0.38** | **131.9x** |
+| `qxl.mobileshowcase` | `deploy` | 41.75 | **0.43** | **96.9x** |
+| `desk-ui` | `source` | 77.25 | **1.24** | **62.5x** |
+| `desk-ui` | `build` | 144.09 | **2.63** | **54.8x** |
+| `desk-ui` | `deploy` | 156.78 | **3.25** | **48.2x** |
+
+**Geometric-mean speedups across passing pairs**: `source` **159.1x** (5 projects), `build` **91.8x** (4 projects), `deploy` **82.4x** (4 projects).
+
+*(All 8 benchmark projects — including `qxl.demobrowser`, `qxl.apiviewer`, and `qxl.dialog` — passed 24/24 builds in `qx-rs`.)*
 
 ---
 

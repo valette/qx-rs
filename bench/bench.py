@@ -38,7 +38,6 @@ class Project:
 
 
 PROJECTS: List[Project] = [
-    Project("desk-ui", "https://github.com/valette/desk-ui.git"),
     Project("qxl.widgetbrowser", "https://github.com/qooxdoo/qxl.widgetbrowser.git"),
     Project("qxl.demobrowser", "https://github.com/qooxdoo/qxl.demobrowser.git"),
     Project("qxl.apiviewer", "https://github.com/qooxdoo/qxl.apiviewer.git"),
@@ -46,6 +45,7 @@ PROJECTS: List[Project] = [
     Project("qxl.packagebrowser", "https://github.com/qooxdoo/qxl.packagebrowser.git"),
     Project("qxl.mobileshowcase", "https://github.com/qooxdoo/qxl.mobileshowcase.git"),
     Project("qxl.dialog", "https://github.com/qooxdoo/qxl.dialog.git"),
+    Project("desk-ui", "https://github.com/valette/desk-ui.git"),
     Project(
         "osparc-simcore",
         "https://github.com/ITISFoundation/osparc-simcore.git",
