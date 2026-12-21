@@ -135,6 +135,7 @@ Measured via `bench/bench.py` (clean builds, `--clean` on every target):
 | `--update-po-files` | — | `false` | Update app `.po` files with newly discovered `msgid`s |
 | `--library-po <policy>` | — | `ignore` | Library translation policy: `ignore`, `untranslated`, `all` |
 | `--local-fonts <bool>` | — | `true` | Prefer local font files over CDNs |
+| `--warn-as-error` | `-E` | `false` | Fail the build on compiler warnings or missing modules |
 | `--verbose` | `-v` | `false` | Enable verbose progress logging |
 | `--quiet` | `-q` | `false` | Suppress normal progress output |
 
@@ -155,7 +156,7 @@ The following `qx` flags and commands are **intentionally not implemented yet** 
 - `--typescript` (`-T`) — `qooxdoo.d.ts` TypeScript declaration writer.
 - `--minify beautify` — formatted JS output (`--minify off` leaves unminified output).
 - `--bundling` (`-b`) — disabling/customizing bundle splitting (all code currently emits into boot package `0`).
-- `--warn-as-error` (`-E`) / `--force` (`-F`) — warning/error policy toggles.
+- `--force` (`-F`) — force-override warnings.
 - `--feedback` (`-f`) — terminal gauge progress bar.
 - `--machine-readable` (`-M`) — structured JSON diagnostic output.
 - `--colorize` — ANSI color toggle.

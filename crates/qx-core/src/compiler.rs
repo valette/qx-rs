@@ -7,6 +7,7 @@ use crate::class_file::{
 use crate::config::{discover_project_libraries, ApplicationConfig, CompileJson, ConfigError};
 use crate::db::{Database, DbClassInfo, ManglePrefixes};
 use crate::dep_graph::{calc_dependencies, expand_classnames};
+use crate::diagnostics::{format_marker, format_missing_module};
 use crate::i18n::{load_cldr_locale, load_required_translations, load_translations, update_po_files};
 use crate::library::{LibraryError, LibrarySymbolTable};
 use crate::minify::{minify_js, MinifyError, MinifyOptions};
@@ -68,6 +69,7 @@ pub struct BuildOptions {
     pub update_po_files: bool,
     pub library_po: String, // "ignore" | "untranslated" | "all"
     pub local_fonts: bool,
+    pub warn_as_error: bool,
     pub verbose: bool,
     pub quiet: bool,
 }
@@ -102,6 +104,7 @@ impl Default for BuildOptions {
             update_po_files: false,
             library_po: "ignore".to_string(),
             local_fonts: true,
+            warn_as_error: false,
             verbose: false,
             quiet: false,
         }
@@ -149,6 +152,7 @@ pub struct DeployOptions {
     pub write_all_translations: bool,
     pub local_fonts: bool,
     pub mangle_privates: bool,
+    pub warn_as_error: bool,
     pub verbose: bool,
     pub quiet: bool,
 }
@@ -176,6 +180,7 @@ impl Default for DeployOptions {
             write_all_translations: false,
             local_fonts: true,
             mangle_privates: true,
+            warn_as_error: false,
             verbose: false,
             quiet: false,
         }
@@ -341,9 +346,10 @@ fn collect_external_preloads(
     required_libraries: &[String],
     dep_externals: &[String],
     output_dir: &Path,
-) -> Result<(Vec<String>, Vec<String>), CompilerError> {
+) -> Result<(Vec<String>, Vec<String>, Vec<String>), CompilerError> {
     let mut uris_before = Vec::new();
     let mut css_before = Vec::new();
+    let mut missing = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
     let mut add_item = |raw: &str, forced_kind: Option<&str>| -> Result<(), CompilerError> {
@@ -368,6 +374,7 @@ fn collect_external_preloads(
         }
 
         let rel = raw.trim_start_matches('/');
+        let mut found = false;
         for ns in required_libraries {
             let Some(lib) = symbols.find_library(ns) else {
                 continue;
@@ -380,8 +387,12 @@ fn collect_external_preloads(
                 }
                 fs::copy(&src, &dst)?;
                 target_vec.push(format!("../resource/{rel}"));
+                found = true;
                 break;
             }
+        }
+        if !found {
+            missing.push(raw.to_string());
         }
         Ok(())
     };
@@ -400,7 +411,7 @@ fn collect_external_preloads(
         add_item(ext, None)?;
     }
 
-    Ok((uris_before, css_before))
+    Ok((uris_before, css_before, missing))
 }
 
 fn compile_wave(
@@ -606,9 +617,11 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
 
     let env_fingerprint = serde_json::to_string(&json!({
         "compilerVersion": env!("CARGO_PKG_VERSION"),
+        "diagnosticsVersion": 2,
         "target": target_name,
         "manglePrivates": opts.mangle_privates,
         "addCreatedAt": opts.add_created_at,
+        "ignores": cfg.ignores,
         "env": base_env,
     }))
     .unwrap_or_default();
@@ -662,6 +675,15 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
         return Err(CompilerError::Other("no matching applications in compile.json".into()));
     }
 
+    let mut all_ignores = cfg.ignores.clone();
+    for app in &selected_apps {
+        for ig in &app.ignores {
+            if !all_ignores.contains(ig) {
+                all_ignores.push(ig.clone());
+            }
+        }
+    }
+
     let compile_opts = CompileOptions {
         environment: base_env.clone(),
         application_types: vec!["browser".to_string()],
@@ -670,7 +692,7 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
         } else {
             PrivateMangling::Off
         },
-        ignores: Vec::new(),
+        ignores: all_ignores,
         add_created_at: opts.add_created_at || opts.verbose_created_at,
         emit_code: true,
     };
@@ -731,6 +753,8 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
 
     let mut app_summaries = Vec::new();
     let mut wrote_root_html = false;
+    let mut total_diagnostics = 0usize;
+    let mut printed_classes: HashSet<String> = HashSet::new();
 
     for app in selected_apps {
         let app_class = opts.app_class_override.as_deref().unwrap_or(&app.class);
@@ -830,16 +854,48 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
             )
         };
 
+        // Emit class compiler markers for classes in this app's load_order (once per class)
+        let mut class_diags: Vec<(String, u32, String)> = Vec::new();
+        for cls in &dep_res.load_order {
+            if !printed_classes.insert(cls.clone()) {
+                continue;
+            }
+            if let Some(info) = db.class_info.get(cls)
+                && let Some(markers) = &info.markers
+            {
+                for m in markers {
+                    let line = m.pos.as_ref().map(|p| p.start.line as u32).unwrap_or(0);
+                    class_diags.push((cls.clone(), line, format_marker(cls, m)));
+                }
+            }
+        }
+        class_diags.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, _, msg) in class_diags {
+            total_diagnostics += 1;
+            if !opts.quiet {
+                eprintln!("{msg}");
+            }
+        }
+
         // Bundle commonjsModules for classes in load_order
         let mut cjs_mods: Vec<String> = Vec::new();
+        let mut cjs_call_sites: IndexMap<String, Vec<String>> = IndexMap::new();
         let mut cjs_seen = HashSet::new();
         for cls in &dep_res.load_order {
             if let Some(info) = db.class_info.get(cls)
                 && let Some(cjs) = &info.commonjs_modules
             {
-                for m in cjs.keys() {
-                    if !app.local_modules.contains_key(m) && cjs_seen.insert(m.clone()) {
-                        cjs_mods.push(m.clone());
+                for (m, locs) in cjs {
+                    if !app.local_modules.contains_key(m) {
+                        if cjs_seen.insert(m.clone()) {
+                            cjs_mods.push(m.clone());
+                        }
+                        let entry = cjs_call_sites.entry(m.clone()).or_default();
+                        for loc in locs {
+                            if !entry.contains(loc) {
+                                entry.push(loc.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -856,6 +912,16 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
                 local_modules: app.local_modules.clone(),
                 output_path: cjs_out_path.clone(),
             })?;
+            for skipped in &bres.skipped_modules {
+                total_diagnostics += 1;
+                if !opts.quiet {
+                    let from = cjs_call_sites
+                        .get(skipped)
+                        .map(|v| v.as_slice())
+                        .unwrap_or(&[]);
+                    eprintln!("{}", format_missing_module(skipped, from));
+                }
+            }
             bundled_modules = bres.bundled_modules.len();
             fs::read_to_string(&cjs_out_path).unwrap_or_default()
         } else {
@@ -873,12 +939,18 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
             serde_json::to_string_pretty(&pkg_data).unwrap_or_else(|_| "{}".to_string())
         );
 
-        let (raw_uris_before, css_before) = collect_external_preloads(
+        let (raw_uris_before, css_before, missing_externals) = collect_external_preloads(
             &symbols,
             &dep_res.required_libraries,
             &dep_res.externals,
             &output_dir,
         )?;
+        for ext in missing_externals {
+            total_diagnostics += 1;
+            if !opts.quiet {
+                eprintln!("warning: Could not locate external resource {ext}");
+            }
+        }
 
         let mut inlined_external_js = String::new();
         let uris_before: Vec<String> = if opts.inline_external_scripts {
@@ -1159,6 +1231,12 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
         });
     }
 
+    if opts.warn_as_error && total_diagnostics > 0 {
+        return Err(CompilerError::Other(format!(
+            "treating {total_diagnostics} diagnostic(s) as error (--warn-as-error)"
+        )));
+    }
+
     Ok(CompileSummary {
         target: target_name.to_string(),
         output_dir,
@@ -1207,6 +1285,7 @@ pub fn deploy_project(opts: &DeployOptions) -> Result<CompileSummary, CompilerEr
         update_po_files: false,
         library_po: "ignore".to_string(),
         local_fonts: opts.local_fonts,
+        warn_as_error: opts.warn_as_error,
         verbose: opts.verbose,
         quiet: opts.quiet,
     })?;

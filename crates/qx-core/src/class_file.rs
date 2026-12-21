@@ -1,4 +1,5 @@
 use crate::db::{DbClassInfo, DependencyInfo, EnvironmentInfo, EnvironmentRequired, LineCol, Marker, MarkerPos};
+use crate::diagnostics::is_known_global;
 use crate::jsdoc::{parse_jsdoc_directives, JsDocDirectives};
 use crate::library::{LibrarySymbolTable, SymbolType};
 use indexmap::IndexMap;
@@ -693,6 +694,7 @@ struct ClassAnalyser<'a, 'b> {
 
     scopes: Vec<Scope>,
     global_symbols: HashSet<String>,
+    unresolved_globals: HashSet<String>,
 
     required_classes: IndexMap<String, DependencyInfo>,
     env_provided: IndexMap<String, bool>,
@@ -739,6 +741,7 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
         opts: &'b CompileOptions,
         mangle_prefix: Option<&'b str>,
         needs_qx_core_env: bool,
+        unresolved_globals: HashSet<String>,
     ) -> Self {
         let mut comments = Vec::new();
         let mut comments_by_attached: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -805,6 +808,7 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
                 is_class_member: false,
             }],
             global_symbols,
+            unresolved_globals,
             required_classes: IndexMap::new(),
             env_provided: IndexMap::new(),
             env_required: IndexMap::new(),
@@ -890,6 +894,24 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
                 if let Some(rule) = IgnoreRule::from_raw(part) {
                     scope.ignores.push(rule);
                 }
+            }
+        }
+    }
+
+    fn symbol_or_prefix_known(&self, name: &str) -> bool {
+        let mut cur = name;
+        loop {
+            if let Some(info) = self.symbols.get_symbol_type(cur)
+                && matches!(
+                    info.symbol_type,
+                    SymbolType::Class | SymbolType::Package | SymbolType::Member
+                )
+            {
+                return true;
+            }
+            match cur.rfind('.') {
+                Some(pos) => cur = &cur[..pos],
+                None => return false,
             }
         }
     }
@@ -1416,6 +1438,21 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
                                     m.super_class = Some(s.clone());
                                 }
                                 self.require_class(&s, None, None, None, None);
+                                let first_seg = s.split('.').next().unwrap_or(&s);
+                                if s != "Object"
+                                    && s != "Error"
+                                    && self.unresolved_globals.contains(first_seg)
+                                    && !self.is_ignored(&s)
+                                    && !self.is_ignored(first_seg)
+                                    && !is_known_global(first_seg)
+                                    && self.symbols.get_symbol_type(&s).is_none()
+                                {
+                                    self.add_marker(
+                                        "class.unresolvedClass",
+                                        Some(prop.value.span()),
+                                        vec![json!(s)],
+                                    );
+                                }
                             }
                         }
                         Expression::ArrayExpression(_) if defining_type != "Class" => {
@@ -1431,6 +1468,21 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
                 "implement" => {
                     let mut collected = Vec::new();
                     self.collect_class_names_in_expr(&prop.value, &mut collected);
+                    for cls in &collected {
+                        let first_seg = cls.split('.').next().unwrap_or(cls);
+                        if self.unresolved_globals.contains(first_seg)
+                            && !self.is_ignored(cls)
+                            && !self.is_ignored(first_seg)
+                            && !is_known_global(first_seg)
+                            && self.symbols.get_symbol_type(cls).is_none()
+                        {
+                            self.add_marker(
+                                "class.unresolvedClass",
+                                Some(prop.value.span()),
+                                vec![json!(cls)],
+                            );
+                        }
+                    }
                     if let Some(m) = self.current_meta_mut() {
                         m.interfaces.extend(collected);
                     }
@@ -1438,6 +1490,21 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
                 "include" | "patch" => {
                     let mut collected = Vec::new();
                     self.collect_class_names_in_expr(&prop.value, &mut collected);
+                    for cls in &collected {
+                        let first_seg = cls.split('.').next().unwrap_or(cls);
+                        if self.unresolved_globals.contains(first_seg)
+                            && !self.is_ignored(cls)
+                            && !self.is_ignored(first_seg)
+                            && !is_known_global(first_seg)
+                            && self.symbols.get_symbol_type(cls).is_none()
+                        {
+                            self.add_marker(
+                                "class.unresolvedClass",
+                                Some(prop.value.span()),
+                                vec![json!(cls)],
+                            );
+                        }
+                    }
                     if let Some(m) = self.current_meta_mut() {
                         m.mixins.extend(collected);
                     }
@@ -1877,21 +1944,29 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
             "this.tr" | "this.marktr" | "qx.locale.Manager.tr" | "qx.locale.Manager.marktr" => {
                 if let Some(a0) = get_str_arg(0) {
                     self.translations.push(json!({ "msgid": a0, "lineNo": line_no }));
+                } else if !call.arguments.is_empty() {
+                    self.add_marker("translate.invalidMessageId", Some(call.span), vec![]);
                 }
             }
             "this.trn" | "qx.locale.Manager.trn" => {
                 if let (Some(a0), Some(a1)) = (get_str_arg(0), get_str_arg(1)) {
                     self.translations.push(json!({ "msgid": a0, "msgid_plural": a1, "lineNo": line_no }));
+                } else if call.arguments.len() >= 2 {
+                    self.add_marker("translate.invalidMessageId", Some(call.span), vec![]);
                 }
             }
             "this.trc" | "qx.locale.Manager.trc" => {
                 if let (Some(a0), Some(a1)) = (get_str_arg(0), get_str_arg(1)) {
                     self.translations.push(json!({ "msgid": a1, "comment": a0, "lineNo": line_no }));
+                } else if call.arguments.len() >= 2 {
+                    self.add_marker("translate.invalidMessageId", Some(call.span), vec![]);
                 }
             }
             "this.trnc" | "qx.locale.Manager.trnc" => {
                 if let (Some(a0), Some(a1), Some(a2)) = (get_str_arg(0), get_str_arg(1), get_str_arg(2)) {
                     self.translations.push(json!({ "msgid": a1, "msgid_plural": a2, "comment": a0, "lineNo": line_no }));
+                } else if call.arguments.len() >= 3 {
+                    self.add_marker("translate.invalidMessageId", Some(call.span), vec![]);
                 }
             }
             _ => {}
@@ -2125,11 +2200,27 @@ impl<'a, 'b> VisitMut<'a> for ClassAnalyser<'a, 'b> {
             let name = collapse_member_expression(expr);
             if !name.starts_with('(') && !name.starts_with("this.") {
                 let first = name.split('.').next().unwrap_or("");
-                if first != "[]"
+                if !first.is_empty()
+                    && first != "[]"
                     && !self.global_symbols.contains(first)
                     && !self.has_declaration(first)
                 {
                     self.require_class(&name, None, None, None, None);
+                    if self.in_member_expr_object_chain == 0
+                        && first != "this"
+                        && !first.starts_with("super")
+                        && self.unresolved_globals.contains(first)
+                        && !is_known_global(first)
+                        && !self.is_ignored(&name)
+                        && !self.is_ignored(first)
+                        && !self.symbol_or_prefix_known(&name)
+                    {
+                        self.add_marker(
+                            "symbol.unresolved",
+                            Some(expr.span()),
+                            vec![json!(name)],
+                        );
+                    }
                 }
             }
             if let Expression::StaticMemberExpression(member) = expr {
@@ -2371,6 +2462,15 @@ pub fn compile_class(
         })
         .collect();
 
+    let unresolved_globals: HashSet<String> = SemanticBuilder::new()
+        .build(&program)
+        .semantic
+        .scoping()
+        .root_unresolved_references()
+        .keys()
+        .map(|k| k.as_str().to_string())
+        .collect();
+
     let mut analyser = ClassAnalyser::new(
         &allocator,
         source_text,
@@ -2380,6 +2480,7 @@ pub fn compile_class(
         opts,
         mangle_prefix,
         needs_qx_core_env,
+        unresolved_globals,
     );
     analyser.visit_program(&mut program);
     analyser.apply_all_unconsumed_header_jsdoc();

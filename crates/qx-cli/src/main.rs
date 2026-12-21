@@ -163,6 +163,9 @@ enum Commands {
         /// Prefer local font files over CDNs
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         local_fonts: bool,
+        /// Treat compiler warnings and missing modules as fatal errors
+        #[arg(short = 'E', long)]
+        warn_as_error: bool,
         /// Enable verbose progress logging
         #[arg(short = 'v', long)]
         verbose: bool,
@@ -232,6 +235,9 @@ enum Commands {
         /// Prefer local font files over CDNs
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         local_fonts: bool,
+        /// Treat compiler warnings and missing modules as fatal errors
+        #[arg(short = 'E', long)]
+        warn_as_error: bool,
         /// Enable verbose progress logging
         #[arg(short = 'v', long)]
         verbose: bool,
@@ -346,6 +352,7 @@ fn main() -> ExitCode {
             update_po_files,
             library_po,
             local_fonts,
+            warn_as_error,
             verbose,
             quiet,
         } => {
@@ -388,6 +395,7 @@ fn main() -> ExitCode {
                 update_po_files,
                 library_po,
                 local_fonts,
+                warn_as_error,
                 verbose,
                 quiet,
             };
@@ -418,6 +426,7 @@ fn main() -> ExitCode {
             write_compile_info,
             write_all_translations,
             local_fonts,
+            warn_as_error,
             verbose,
             quiet,
         } => {
@@ -453,6 +462,7 @@ fn main() -> ExitCode {
                 write_all_translations,
                 local_fonts,
                 mangle_privates,
+                warn_as_error,
                 verbose,
                 quiet,
             })

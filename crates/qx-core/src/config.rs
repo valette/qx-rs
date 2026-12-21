@@ -102,6 +102,8 @@ pub struct CompileJson {
     #[serde(default)]
     pub locales: Vec<String>,
     #[serde(default)]
+    pub ignores: Vec<String>,
+    #[serde(default)]
     pub environment: IndexMap<String, Value>,
     #[serde(default)]
     pub applications: Vec<ApplicationConfig>,
@@ -142,6 +144,8 @@ pub struct ApplicationConfig {
     pub include: Vec<String>,
     #[serde(default)]
     pub exclude: Vec<String>,
+    #[serde(default)]
+    pub ignores: Vec<String>,
     #[serde(rename = "localModules", default)]
     pub local_modules: IndexMap<String, String>,
 }

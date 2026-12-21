@@ -5,6 +5,7 @@ pub mod compiler;
 pub mod config;
 pub mod db;
 pub mod dep_graph;
+pub mod diagnostics;
 pub mod i18n;
 pub mod jsdoc;
 pub mod library;
