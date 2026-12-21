@@ -1,3 +1,8 @@
 /target
 **/*.node
 node_modules
+/bench/qx/
+/bench/qx-rs/
+/bench/logs/
+/bench/results.json
+/bench/results.md
