@@ -230,17 +230,35 @@ def prepare_project(
         return None
 
     if not skip_install:
-        print(f"  [{compiler}] npm install ({proj.name})...")
-        res = run_cmd(
-            ["npm", "install", "--no-audit", "--no-fund"],
-            cwd=work_dir,
-            log_file=logs_dir / compiler / proj.name / "npm-install.log",
-            dry_run=dry_run,
-            timeout=timeout,
-        )
-        if not res.ok:
-            print(f"  [{compiler}] npm install FAILED for {proj.name}: {res.error_tail}")
-            return None
+        if dry_run or (work_dir / "package.json").is_file():
+            print(f"  [{compiler}] npm install ({proj.name})...")
+            res = run_cmd(
+                ["npm", "install", "--no-audit", "--no-fund"],
+                cwd=work_dir,
+                log_file=logs_dir / compiler / proj.name / "npm-install.log",
+                dry_run=dry_run,
+                timeout=timeout,
+            )
+            if not res.ok:
+                print(f"  [{compiler}] npm install FAILED for {proj.name}: {res.error_tail}")
+                return None
+
+        # Many official qxl.* repos have no package.json (or omit @qooxdoo/framework),
+        # assuming a global `qx` CLI. Install @qooxdoo/framework@7.9.4 locally with --no-save
+        # so both `npx qx` and `qx-rs` can find it cleanly.
+        qx_manifest = work_dir / "node_modules" / "@qooxdoo" / "framework" / "Manifest.json"
+        if dry_run or not qx_manifest.is_file():
+            print(f"  [{compiler}] installing @qooxdoo/framework@7.9.4 ({proj.name})...")
+            res = run_cmd(
+                ["npm", "install", "--no-save", "--no-audit", "--no-fund", "@qooxdoo/framework@7.9.4"],
+                cwd=work_dir,
+                log_file=logs_dir / compiler / proj.name / "npm-install-qx.log",
+                dry_run=dry_run,
+                timeout=timeout,
+            )
+            if not res.ok:
+                print(f"  [{compiler}] @qooxdoo/framework install FAILED for {proj.name}: {res.error_tail}")
+                return None
 
         # Ensure qx_packages/ and qx-lock.json exist before timed builds.
         # Many repos (like desk-ui) gitignore qx-lock.json and only declare deps in Manifest.json.
