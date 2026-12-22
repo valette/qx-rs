@@ -45,14 +45,14 @@ cargo test --workspace
 
 ### Publishing a release
 
-Add an `NPM_TOKEN` repository secret in GitHub Settings → Secrets and variables → Actions, then push a version tag:
+Releases use **npm Trusted Publishing (OIDC)** — no `NPM_TOKEN` secret is required once the 6 `qx-rs*` packages are linked to `valette/qx-rs` / `release.yml` in npmjs.com package settings. To cut a new release, push a version tag:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.2
+git push origin v0.1.2
 ```
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) builds all 5 platform targets and publishes the platform packages followed by `qx-rs`.
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds all 5 platform targets and publishes the platform packages followed by `qx-rs` with provenance.
 
 ---
 

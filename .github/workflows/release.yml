@@ -66,6 +66,9 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -73,6 +76,9 @@ jobs:
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
+
+      - name: Ensure npm supports Trusted Publishing (OIDC)
+        run: npm install -g npm@latest
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -123,12 +129,10 @@ jobs:
           ' "${VERSION}"
 
       - name: Publish platform packages and wrapper
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
           for pkg in qx-rs-linux-x64-gnu qx-rs-linux-arm64-gnu qx-rs-darwin-x64 qx-rs-darwin-arm64 qx-rs-win32-x64 qx-rs; do
             echo "Publishing ${pkg}..."
-            (cd "npm/${pkg}" && npm publish --access public)
+            (cd "npm/${pkg}" && npm publish --provenance --access public)
           done
