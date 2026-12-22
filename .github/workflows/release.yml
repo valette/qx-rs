@@ -15,6 +15,7 @@ jobs:
   build:
     name: Build (${{ matrix.pkg }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -64,7 +65,7 @@ jobs:
   publish:
     name: Publish to npm
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish == 'true'
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish == 'true')
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -85,18 +86,27 @@ jobs:
         with:
           path: artifacts
 
-      - name: Stage binaries into npm packages
+      - name: Stage available binaries into npm packages
         shell: bash
         run: |
           set -euo pipefail
           cp README.md npm/qx-rs/README.md
+          mkdir -p artifacts
           for pkg in qx-rs-linux-x64-gnu qx-rs-linux-arm64-gnu qx-rs-darwin-x64 qx-rs-darwin-arm64; do
-            mkdir -p "npm/${pkg}/bin"
-            cp "artifacts/${pkg}/qx-rs" "npm/${pkg}/bin/qx-rs"
-            chmod +x "npm/${pkg}/bin/qx-rs"
+            if [ -f "artifacts/${pkg}/qx-rs" ]; then
+              mkdir -p "npm/${pkg}/bin"
+              cp "artifacts/${pkg}/qx-rs" "npm/${pkg}/bin/qx-rs"
+              chmod +x "npm/${pkg}/bin/qx-rs"
+            else
+              echo "::warning::Artifact missing for ${pkg}; skipping"
+            fi
           done
-          mkdir -p "npm/qx-rs-win32-x64/bin"
-          cp "artifacts/qx-rs-win32-x64/qx-rs.exe" "npm/qx-rs-win32-x64/bin/qx-rs.exe"
+          if [ -f "artifacts/qx-rs-win32-x64/qx-rs.exe" ]; then
+            mkdir -p "npm/qx-rs-win32-x64/bin"
+            cp "artifacts/qx-rs-win32-x64/qx-rs.exe" "npm/qx-rs-win32-x64/bin/qx-rs.exe"
+          else
+            echo "::warning::Artifact missing for qx-rs-win32-x64; skipping"
+          fi
 
       - name: Sync npm package versions from git tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -129,11 +139,34 @@ jobs:
             }
           ' "${VERSION}"
 
-      - name: Publish platform packages and wrapper
+      - name: Publish available platform packages and wrapper
         shell: bash
         run: |
           set -euo pipefail
-          for pkg in qx-rs-linux-x64-gnu qx-rs-linux-arm64-gnu qx-rs-darwin-x64 qx-rs-darwin-arm64 qx-rs-win32-x64 qx-rs; do
-            echo "Publishing ${pkg}..."
+          available=0
+          publish_if_missing() {
+            local pkg="$1"
+            local ver
+            ver="$(node -p "require('./npm/${pkg}/package.json').version")"
+            if npm view "${pkg}@${ver}" version >/dev/null 2>&1; then
+              echo "${pkg}@${ver} is already published on npm; skipping."
+              return 0
+            fi
+            echo "Publishing ${pkg}@${ver}..."
             (cd "npm/${pkg}" && npm publish --provenance --access public)
+          }
+          for pkg in qx-rs-linux-x64-gnu qx-rs-linux-arm64-gnu qx-rs-darwin-x64 qx-rs-darwin-arm64; do
+            if [ -f "npm/${pkg}/bin/qx-rs" ]; then
+              available=$((available + 1))
+              publish_if_missing "${pkg}"
+            fi
           done
+          if [ -f "npm/qx-rs-win32-x64/bin/qx-rs.exe" ]; then
+            available=$((available + 1))
+            publish_if_missing "qx-rs-win32-x64"
+          fi
+          if [ "${available}" -eq 0 ]; then
+            echo "::error::No platform binaries were built; aborting publish."
+            exit 1
+          fi
+          publish_if_missing "qx-rs"
