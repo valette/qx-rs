@@ -274,11 +274,14 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
     ];
     if let Some(proc_path) = aliases.get("process") {
         let p = serde_json::to_string(&proc_path.to_string_lossy().to_string()).unwrap();
+        // Keep the browser process polyfill scoped to the bundle IIFE (matching Browserify)
+        // so browser Qooxdoo classes like NodeConsole/Runtime/Promise do not mistake the
+        // browser for Node.js.
         globals_lines.push(format!(
-            "  if (typeof g.process === \"undefined\") g.process = require({p});"
+            "  if (typeof process === \"undefined\") process = require({p});"
         ));
         globals_lines.push(
-            "  if (g.process && typeof g.process.emitWarning !== \"function\") g.process.emitWarning = function (msg) { if (typeof console !== \"undefined\" && console.warn) console.warn(msg); };"
+            "  if (process && typeof process.emitWarning !== \"function\") process.emitWarning = function (msg) { if (typeof console !== \"undefined\" && console.warn) console.warn(msg); };"
                 .to_string(),
         );
     }
@@ -378,6 +381,16 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
         Ok::<(), BundleError>(())
     })?;
 
+    if aliases.contains_key("process") {
+        let code = fs::read_to_string(&req.output_path)?;
+        if let Some(rest) = code.strip_prefix("(function() {") {
+            let patched = format!(
+                "(function() {{\n\tvar process = typeof globalThis !== \"undefined\" ? globalThis.process : undefined;{rest}"
+            );
+            fs::write(&req.output_path, patched)?;
+        }
+    }
+
     let bytes_written = fs::metadata(&req.output_path)?.len() as usize;
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -421,6 +434,47 @@ mod tests {
         assert!(
             code.contains("MODULE_NOT_FOUND"),
             "expected MODULE_NOT_FOUND error code in bundle output"
+        );
+        assert!(
+            !code.contains("g.process = require("),
+            "process polyfill must not leak onto globalThis"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scopes_process_polyfill_to_iife_when_present() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx_rs_bundle_proc_{nanos}"));
+        let proc_dir = dir.join("node_modules/process");
+        fs::create_dir_all(&proc_dir).unwrap();
+        fs::write(
+            proc_dir.join("browser.js"),
+            "module.exports = { env: {}, browser: true };\n",
+        )
+        .unwrap();
+        let out = dir.join("commonjs-browserify.js");
+
+        bundle_commonjs(&BundleRequest {
+            project_dir: dir.clone(),
+            modules: vec![],
+            local_modules: IndexMap::new(),
+            output_path: out.clone(),
+        })
+        .expect("bundle_commonjs");
+
+        let code = fs::read_to_string(&out).expect("read output");
+        assert!(
+            code.contains("var process = typeof globalThis !== \"undefined\" ? globalThis.process : undefined;"),
+            "expected IIFE-scoped process declaration in bundle output"
+        );
+        assert!(
+            !code.contains("g.process = require("),
+            "process polyfill must not leak onto globalThis"
         );
 
         let _ = fs::remove_dir_all(&dir);
