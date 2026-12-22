@@ -43,17 +43,6 @@ Run the test suite:
 cargo test --workspace
 ```
 
-### Publishing a release
-
-Releases use **npm Trusted Publishing (OIDC)** — no `NPM_TOKEN` secret is required once the 6 `qx-rs*` packages are linked to `valette/qx-rs` / `release.yml` in npmjs.com package settings. To cut a new release, push a version tag:
-
-```bash
-git tag v0.1.2
-git push origin v0.1.2
-```
-
-[`.github/workflows/release.yml`](.github/workflows/release.yml) builds all 5 platform targets and publishes the platform packages followed by `qx-rs` with provenance.
-
 ---
 
 ## Quick Start
@@ -160,7 +149,23 @@ The following `qx` flags and commands are **intentionally not implemented yet** 
 - `--feedback` (`-f`) — terminal gauge progress bar.
 - `--machine-readable` (`-M`) — structured JSON diagnostic output.
 - `--colorize` — ANSI color toggle.
-- Custom JS `compile.js` plugin hooks (`qxl.apiviewer` is implemented natively in Rust; arbitrary third-party Node `compile.js` scripts are not executed).
+- Custom JS `compile.js` plugin hooks (see [Custom JS `compile.js` Plugin Hooks](#custom-js-compilejs-plugin-hooks) below).
+
+### Custom JS `compile.js` Plugin Hooks
+
+`qxl.apiviewer` is implemented natively in Rust (`crates/qx-core/src/apiviewer.rs`), while arbitrary third-party Node `compile.js` scripts are not executed.
+
+- **Why general support is difficult:** Qooxdoo `compile.js` plugins define `qx.Class.define(...)` subclasses of `qx.tool.cli.api.CompilerApi` and `qx.tool.cli.api.LibraryApi` and attach listeners (e.g. `writingApplication`, `writtenMetaData`, `making`/`made`) that reach into live Qooxdoo Node.js compiler objects (`Analyser`, `Maker`, `Target`, `ApplicationMeta`, `MetaDatabase`). Emulating that object graph across a Rust↔Node IPC bridge would be complex and brittle.
+- **Performance impact:**
+  - Keeping `qxl.apiviewer` native in Rust preserves full speed (0 ms Node overhead).
+  - Delegating `qxl.apiviewer` back to JS would significantly slow down API builds (~0.5–1.5 s Node + `@qooxdoo/framework` startup plus single-threaded JS `CreateClassDb` metadata processing).
+  - **Narrower future candidate:** supporting boundary-only hooks (`CompilerApi.load()` for dynamic config and `afterDeploy()` / `afterProcessFinished()` post-hooks using plain JSON data), which would only incur Node startup overhead when a custom `compile.js` is present (zero cost otherwise).
+
+### Upstream Qooxdoo Compiler Test Suite
+
+The upstream `qooxdoo/qooxdoo` (`@qooxdoo/framework`) repository includes compiler unit tests (`qx.test.compiler.ClassFile` with `unittest/compiler/classIssue*.js` fixtures in the git repo, `qx.test.compiler.jsdoc.Parser`, and `qx.test.tool.utils.Utils`, run via `qx test`) as well as `tape`/`dirsum` integration tests.
+
+- **Future candidate (not yet integrated):** porting the `ClassFile` and JSDoc regression cases into `qx-core` Rust unit tests and/or running differential `qx` vs `qx-rs` tests against upstream fixtures.
 
 ### Non-Compiler `qx` Commands (use `qx`)
 - `qx pkg` (`update`, `install`, `upgrade`)
