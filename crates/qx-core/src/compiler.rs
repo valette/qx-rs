@@ -5,7 +5,7 @@ use crate::class_file::{
     CompileOptions, PrivateMangling,
 };
 use crate::config::{
-    discover_project_libraries_detailed, ApplicationConfig, CompileJson, ConfigError,
+    discover_project_libraries_for_config, ApplicationConfig, CompileJson, ConfigError,
 };
 use crate::db::{Database, DbClassInfo, ManglePrefixes};
 use crate::dep_graph::{calc_dependencies, expand_classnames};
@@ -648,7 +648,7 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
     fs::create_dir_all(&output_dir)?;
     let _ = fs::write(&fp_path, &env_fingerprint);
 
-    let discovered = discover_project_libraries_detailed(&project_dir)?;
+    let discovered = discover_project_libraries_for_config(&project_dir, &cfg.libraries)?;
     let lib_dirs = discovered.dirs;
     let missing_libraries = discovered.missing;
     let mut total_diagnostics = 0usize;
@@ -660,10 +660,17 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
                 .as_deref()
                 .or(lib.name.as_deref())
                 .unwrap_or(lib.path.as_str());
-            eprintln!(
-                "warning: Missing library '{label}' at '{}' (from qx-lock.json) — run 'qx pkg install'",
-                lib.path
-            );
+            if lib.uri.is_none() && lib.name.is_none() {
+                eprintln!(
+                    "warning: Missing library '{label}' at '{}' (from compile.json)",
+                    lib.path
+                );
+            } else {
+                eprintln!(
+                    "warning: Missing library '{label}' at '{}' (from qx-lock.json) — run 'qx pkg install'",
+                    lib.path
+                );
+            }
         }
     }
     let symbols = LibrarySymbolTable::from_library_dirs(&lib_dirs)?;

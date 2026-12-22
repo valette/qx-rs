@@ -72,14 +72,16 @@ pub struct DiscoveredLibraries {
 }
 
 /// Discovers all library directories for a Qooxdoo project and reports any
-/// `qx-lock.json` entries whose `Manifest.json` is missing on disk.
-/// 1. `project_dir` itself (if `Manifest.json` exists)
-/// 2. Every `path` entry from `qx-lock.json` (resolved relative to `project_dir`)
-/// 3. `project_dir/node_modules/@qooxdoo/framework` (if `Manifest.json` exists)
+/// `compile.json` or `qx-lock.json` entries whose `Manifest.json` is missing on disk.
+/// 1. Every entry from `config_libraries` (`compile.json` `"libraries"`) resolved relative to `project_dir`
+/// 2. `project_dir` itself (if `Manifest.json` exists)
+/// 3. Every `path` entry from `qx-lock.json` (resolved relative to `project_dir`)
+/// 4. `project_dir/node_modules/@qooxdoo/framework` (if `Manifest.json` exists)
 ///
 /// Deduplicates by canonical path while preserving discovery order.
-pub fn discover_project_libraries_detailed(
+pub fn discover_project_libraries_for_config(
     project_dir: &Path,
+    config_libraries: &[String],
 ) -> Result<DiscoveredLibraries, ConfigError> {
     let mut dirs = Vec::new();
     let mut missing = Vec::new();
@@ -97,6 +99,16 @@ pub fn discover_project_libraries_detailed(
                 false
             }
         };
+
+    for lib_path in config_libraries {
+        if !push_if_manifest(project_dir.join(lib_path), &mut dirs, &mut seen) {
+            missing.push(MissingLibrary {
+                name: None,
+                path: lib_path.clone(),
+                uri: None,
+            });
+        }
+    }
 
     push_if_manifest(project_dir.to_path_buf(), &mut dirs, &mut seen);
 
@@ -118,6 +130,21 @@ pub fn discover_project_libraries_detailed(
     push_if_manifest(framework_dir, &mut dirs, &mut seen);
 
     Ok(DiscoveredLibraries { dirs, missing })
+}
+
+/// Discovers all library directories for a Qooxdoo project and reports any
+/// `compile.json` or `qx-lock.json` entries whose `Manifest.json` is missing on disk.
+/// Reads `project_dir/compile.json` `"libraries"` when present.
+pub fn discover_project_libraries_detailed(
+    project_dir: &Path,
+) -> Result<DiscoveredLibraries, ConfigError> {
+    let compile_path = project_dir.join("compile.json");
+    if compile_path.is_file() {
+        let cfg = CompileJson::load_from_file(&compile_path)?;
+        discover_project_libraries_for_config(project_dir, &cfg.libraries)
+    } else {
+        discover_project_libraries_for_config(project_dir, &[])
+    }
 }
 
 /// Discovers all library directories for a Qooxdoo project:
@@ -142,6 +169,8 @@ pub struct CompileJson {
     pub ignores: Vec<String>,
     #[serde(default)]
     pub environment: IndexMap<String, Value>,
+    #[serde(default)]
+    pub libraries: Vec<String>,
     #[serde(default)]
     pub applications: Vec<ApplicationConfig>,
     #[serde(default)]
@@ -257,6 +286,50 @@ mod tests {
                 name: Some("versionlabel".to_string()),
                 path: "qx_packages/qooxdoo_qxl_versionlabel_v2_0_2".to_string(),
                 uri: Some("qooxdoo/qxl.versionlabel".to_string()),
+            }]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_compile_json_libraries() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx_rs_cfg_libs_{nanos}"));
+        let extra = dir.join("node_modules/extra-lib");
+        fs::create_dir_all(&extra).unwrap();
+        fs::write(
+            dir.join("Manifest.json"),
+            r#"{"info":{"name":"app","version":"1.0.0"},"provides":{"namespace":"app","class":"source/class"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            extra.join("Manifest.json"),
+            r#"{"info":{"name":"extra","version":"1.0.0"},"provides":{"namespace":"extra","class":"source/class"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("compile.json"),
+            r#"{
+                "libraries": ["node_modules/extra-lib", ".", "node_modules/missing-lib"],
+                "applications": []
+            }"#,
+        )
+        .unwrap();
+
+        let discovered = discover_project_libraries_detailed(&dir).expect("discover");
+        let extra_canon = fs::canonicalize(&extra).unwrap();
+        let dir_canon = fs::canonicalize(&dir).unwrap();
+        assert_eq!(discovered.dirs, vec![extra_canon, dir_canon]);
+        assert_eq!(
+            discovered.missing,
+            vec![MissingLibrary {
+                name: None,
+                path: "node_modules/missing-lib".to_string(),
+                uri: None,
             }]
         );
 

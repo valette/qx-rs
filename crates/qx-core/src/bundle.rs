@@ -290,7 +290,7 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
     }
 
     let entry_src = format!(
-        "(function () {{\n{globals}\n  var __qxModules = Object.create(null);\n{regs}\n  g.require = function require(id) {{\n    var fn = __qxModules[id];\n    if (fn) return fn();\n    throw new Error(\"Cannot find module '\" + id + \"'\");\n  }};\n}})();\n",
+        "(function () {{\n{globals}\n  var __prevRequire = typeof g.require === \"function\" ? g.require : null;\n  var __qxModules = Object.create(null);\n{regs}\n  g.require = function require(id) {{\n    var fn = __qxModules[id];\n    if (fn) return fn();\n    if (__prevRequire) return __prevRequire(id);\n    var err = new Error(\"Cannot find module '\" + id + \"'\");\n    err.code = \"MODULE_NOT_FOUND\";\n    throw err;\n  }};\n}})();\n",
         globals = globals_lines.join("\n"),
         regs = registry_lines.join("\n"),
     );
@@ -388,4 +388,41 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
         bytes_written,
         elapsed_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emitted_require_chains_prev_require_and_sets_module_not_found() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx_rs_bundle_chain_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("commonjs-browserify.js");
+
+        let res = bundle_commonjs(&BundleRequest {
+            project_dir: dir.clone(),
+            modules: vec![],
+            local_modules: IndexMap::new(),
+            output_path: out.clone(),
+        })
+        .expect("bundle_commonjs");
+
+        assert!(res.bytes_written > 0);
+        let code = fs::read_to_string(&out).expect("read output");
+        assert!(
+            code.contains("__prevRequire"),
+            "expected __prevRequire chaining in bundle output"
+        );
+        assert!(
+            code.contains("MODULE_NOT_FOUND"),
+            "expected MODULE_NOT_FOUND error code in bundle output"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

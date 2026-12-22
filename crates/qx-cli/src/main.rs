@@ -10,7 +10,9 @@ use qx_core::class_file::{
 use qx_core::compiler::{
     compile_project, deploy_project, BuildOptions, CompileSummary, DeployOptions,
 };
-use qx_core::config::discover_project_libraries;
+use qx_core::config::{
+    discover_project_libraries, discover_project_libraries_for_config, CompileJson,
+};
 use qx_core::db::{Database, DbClassInfo};
 use qx_core::library::{LibrarySymbolTable, SymbolType};
 use qx_core::meta::build_meta_database;
@@ -1125,7 +1127,15 @@ fn run_watch_loop(
         watched_count += 1;
     }
 
-    if let Ok(lib_dirs) = discover_project_libraries(&project_dir) {
+    let watched_lib_dirs = if cfg_path.is_file() {
+        CompileJson::load_from_file(&cfg_path)
+            .and_then(|cfg| discover_project_libraries_for_config(&project_dir, &cfg.libraries))
+            .map(|d| d.dirs)
+            .or_else(|_| discover_project_libraries(&project_dir))
+    } else {
+        discover_project_libraries(&project_dir)
+    };
+    if let Ok(lib_dirs) = watched_lib_dirs {
         for lib_dir in lib_dirs {
             let manifest = lib_dir.join("Manifest.json");
             if manifest.exists()
