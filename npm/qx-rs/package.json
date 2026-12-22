@@ -24,7 +24,8 @@
     "qx-rs": "bin/qx-rs.js"
   },
   "files": [
-    "bin/qx-rs.js"
+    "bin/qx-rs.js",
+    "README.md"
   ],
   "engines": {
     "node": ">=16"

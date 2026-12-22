@@ -7,3 +7,4 @@ node_modules
 /bench/results.json
 /bench/results.md
 /npm/qx-rs-*/bin/
+/npm/qx-rs/README.md

@@ -1,13 +1,25 @@
 {
   "name": "qx-rs-linux-x64-gnu",
-  "version": "0.1.0",
-  "description": "Linux x64 GNU binary for qx-rs",
+  "version": "0.1.1",
+  "description": "Linux x64 GNU binary for qx-rs (Qooxdoo Rust compiler)",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/valette/qx-rs.git"
   },
+  "homepage": "https://github.com/valette/qx-rs",
+  "bugs": {
+    "url": "https://github.com/valette/qx-rs/issues"
+  },
+  "keywords": [
+    "qooxdoo",
+    "compiler",
+    "rust",
+    "qx-rs",
+    "linux",
+    "x64"
+  ],
   "os": ["linux"],
   "cpu": ["x64"],
-  "files": ["bin/qx-rs"]
+  "files": ["bin/qx-rs", "README.md"]
 }

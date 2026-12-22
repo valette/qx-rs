@@ -89,6 +89,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cp README.md npm/qx-rs/README.md
           for pkg in qx-rs-linux-x64-gnu qx-rs-linux-arm64-gnu qx-rs-darwin-x64 qx-rs-darwin-arm64; do
             mkdir -p "npm/${pkg}/bin"
             cp "artifacts/${pkg}/qx-rs" "npm/${pkg}/bin/qx-rs"

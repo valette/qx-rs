@@ -1,13 +1,26 @@
 {
   "name": "qx-rs-win32-x64",
-  "version": "0.1.0",
-  "description": "Windows x64 binary for qx-rs",
+  "version": "0.1.1",
+  "description": "Windows x64 binary for qx-rs (Qooxdoo Rust compiler)",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/valette/qx-rs.git"
   },
+  "homepage": "https://github.com/valette/qx-rs",
+  "bugs": {
+    "url": "https://github.com/valette/qx-rs/issues"
+  },
+  "keywords": [
+    "qooxdoo",
+    "compiler",
+    "rust",
+    "qx-rs",
+    "windows",
+    "win32",
+    "x64"
+  ],
   "os": ["win32"],
   "cpu": ["x64"],
-  "files": ["bin/qx-rs.exe"]
+  "files": ["bin/qx-rs.exe", "README.md"]
 }
