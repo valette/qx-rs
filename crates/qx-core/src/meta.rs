@@ -297,6 +297,7 @@ fn parse_jsdoc_comment_json(comment_body: &str) -> Option<Value> {
 pub fn extract_file_description(source: &str) -> Option<String> {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, SourceType::cjs().with_jsx(true)).parse();
+    let mut fallback: Option<String> = None;
     for comment in &ret.program.comments {
         if !comment.is_block() {
             continue;
@@ -313,8 +314,22 @@ pub fn extract_file_description(source: &str) -> Option<String> {
         {
             return Some(desc.to_string());
         }
+        if fallback.is_none() {
+            let normalized = format!("*\n{raw}");
+            if let Some(val) = parse_jsdoc_comment_json(&normalized)
+                && let Some(desc) = val
+                    .get("@description")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|e| e.get("body"))
+                    .and_then(|b| b.as_str())
+                && !desc.is_empty()
+            {
+                fallback = Some(desc.to_string());
+            }
+        }
     }
-    None
+    fallback
 }
 
 fn find_leading_jsdoc(comments: &[Comment], source: &str, node_start: u32) -> Option<Value> {
@@ -693,7 +708,6 @@ fn extract_class_meta(
                         };
                         let doc = find_leading_jsdoc(comments, &source, pp.span.start);
                         let mut pobj = Map::new();
-                        pobj.insert("name".to_string(), json!(name));
                         pobj.insert("jsdoc".to_string(), doc.unwrap_or(Value::Null));
                         pobj.insert("location".to_string(), lines.location(pp.span));
                         let mut json_cfg = Map::new();
@@ -706,11 +720,7 @@ fn extract_class_meta(
                                     continue;
                                 };
                                 if let Some(val) = lit_to_json(&fp.value) {
-                                    json_cfg.insert(fk.clone(), val.clone());
-                                    pobj.insert(fk.clone(), val.clone());
-                                    if fk == "check" && val.is_string() {
-                                        pobj.insert("type".to_string(), val);
-                                    }
+                                    json_cfg.insert(fk, val);
                                 }
                             }
                         }
@@ -932,12 +942,24 @@ pub fn build_meta_database(
     let results: Vec<(String, Option<Value>, PathBuf, bool)> = work
         .par_iter()
         .map(|(cls, src_path, out_path, mtime_ms)| {
-            // Check incremental freshness
+            // Check incremental freshness (and invalidate stale meta with flattened property keys)
             if let Ok(raw) = fs::read_to_string(out_path)
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
                 && val.get("lastModified").and_then(|v| v.as_u64()) == Some(*mtime_ms as u64)
             {
-                return (cls.clone(), Some(val), out_path.clone(), false);
+                let has_stale_props = val
+                    .get("properties")
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|props| {
+                        props.values().any(|p| {
+                            p.get("name").is_some()
+                                || p.get("event").is_some()
+                                || p.get("refine").is_some()
+                        })
+                    });
+                if !has_stale_props {
+                    return (cls.clone(), Some(val), out_path.clone(), false);
+                }
             }
             let parsed = extract_class_meta(cls, src_path, &meta_dir, *mtime_ms);
             (cls.clone(), parsed, out_path.clone(), true)
@@ -1058,9 +1080,14 @@ qx.Class.define("demo.Sample", {
             meta["jsdoc"]["@childControl"][0]["controlName"],
             "label"
         );
-        assert_eq!(meta["properties"]["enabled"]["check"], "Boolean");
-        assert_eq!(meta["properties"]["enabled"]["type"], "Boolean");
-        assert_eq!(meta["properties"]["enabled"]["event"], "changeEnabled");
+        assert_eq!(meta["properties"]["enabled"]["json"]["check"], "Boolean");
+        assert_eq!(
+            meta["properties"]["enabled"]["json"]["event"],
+            "changeEnabled"
+        );
+        assert!(meta["properties"]["enabled"].get("name").is_none());
+        assert!(meta["properties"]["enabled"].get("event").is_none());
+        assert!(meta["properties"]["enabled"].get("refine").is_none());
         assert_eq!(meta["events"]["ready"]["type"], "qx.event.type.Event");
         assert_eq!(meta["statics"]["VERSION"]["type"], "variable");
         assert_eq!(meta["statics"]["helper"]["type"], "function");
@@ -1070,5 +1097,12 @@ qx.Class.define("demo.Sample", {
         assert_eq!(meta["members"]["__privMethod"]["access"], "private");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_file_description_from_plain_block_comment() {
+        let src = "/*\n * The *qx.ui.form* namespace.\n */\n";
+        let desc = extract_file_description(src).expect("description should be extracted");
+        assert!(desc.contains("qx.ui.form"));
     }
 }

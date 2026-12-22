@@ -249,6 +249,23 @@ pub fn build_apiviewer_data(
         }
     }
 
+    // Ensure every package directory has a package.html so qxl.apiviewer.dao.Package.load()
+    // never hits a 404 (which rejects with undefined and crashes reading e.message).
+    for entry in WalkDir::new(&apidata_dir)
+        .min_depth(1)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        let pkg_html = entry.path().join("package.html");
+        if !pkg_html.exists() {
+            fs::write(pkg_html, "")?;
+            package_html_count += 1;
+        }
+    }
+
     let index_json = build_apiviewer_index(&all_meta, &selected);
     fs::write(
         apidata_dir.join("apiviewer.json"),
@@ -313,5 +330,73 @@ mod tests {
         assert_eq!(idx["apiindex"]["index"]["#title"], json!([[6, 0]]));
         assert_eq!(idx["apiindex"]["index"]["#ready"], json!([[5, 0]]));
         assert_eq!(idx["apiindex"]["index"]["#pane"], json!([[10, 0]]));
+    }
+
+    #[test]
+    fn writes_package_html_for_init_and_empty_packages() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx_apiviewer_test_{nanos}"));
+        let lib_root = dir.join("lib");
+        let pkg_with_init = lib_root.join("source/class/demo/forms");
+        let pkg_without_init = lib_root.join("source/class/demo/empty");
+        fs::create_dir_all(&pkg_with_init).unwrap();
+        fs::create_dir_all(&pkg_without_init).unwrap();
+        fs::create_dir_all(lib_root.join("source/resource")).unwrap();
+        fs::create_dir_all(lib_root.join("source/translation")).unwrap();
+
+        fs::write(
+            lib_root.join("Manifest.json"),
+            r#"{
+              "info": { "name": "demo", "version": "1.0.0" },
+              "provides": {
+                "namespace": "demo",
+                "encoding": "utf-8",
+                "class": "source/class",
+                "resource": "source/resource",
+                "translation": "source/translation"
+              }
+            }"#,
+        )
+        .unwrap();
+
+        fs::write(
+            pkg_with_init.join("__init__.js"),
+            "/*\n * Demo forms package.\n */\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_with_init.join("Form.js"),
+            "qx.Class.define(\"demo.forms.Form\", { extend: qx.core.Object });\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_without_init.join("Helper.js"),
+            "qx.Class.define(\"demo.empty.Helper\", { extend: qx.core.Object });\n",
+        )
+        .unwrap();
+
+        let symbols = LibrarySymbolTable::from_library_dirs(&[lib_root]).unwrap();
+
+        let out_dir = dir.join("out");
+        let _summary = build_apiviewer_data(&dir, &out_dir, &symbols, &[], &[]).unwrap();
+
+        let with_html =
+            fs::read_to_string(out_dir.join("resource/apidata/demo/forms/package.html")).unwrap();
+        assert!(with_html.contains("Demo forms package."));
+
+        let empty_html =
+            fs::read_to_string(out_dir.join("resource/apidata/demo/empty/package.html")).unwrap();
+        assert_eq!(empty_html, "");
+
+        let parent_html =
+            fs::read_to_string(out_dir.join("resource/apidata/demo/package.html")).unwrap();
+        assert_eq!(parent_html, "");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
