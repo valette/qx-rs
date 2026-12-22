@@ -277,6 +277,10 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
         globals_lines.push(format!(
             "  if (typeof g.process === \"undefined\") g.process = require({p});"
         ));
+        globals_lines.push(
+            "  if (g.process && typeof g.process.emitWarning !== \"function\") g.process.emitWarning = function (msg) { if (typeof console !== \"undefined\" && console.warn) console.warn(msg); };"
+                .to_string(),
+        );
     }
     if let Some(buf_path) = aliases.get("buffer") {
         let p = serde_json::to_string(&buf_path.to_string_lossy().to_string()).unwrap();
@@ -332,6 +336,14 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
     options.file = Some(req.output_path.to_string_lossy().to_string());
     options.format = Some(OutputFormat::Iife);
     options.platform = Some(Platform::Browser);
+    options.define = Some(
+        std::iter::once((
+            "import.meta.url".to_string(),
+            "(typeof document !== \"undefined\" && document.baseURI || typeof location !== \"undefined\" && location.href || \"http://localhost/\")"
+                .to_string(),
+        ))
+        .collect(),
+    );
     options.external = Some(IsExternal::from(
         UNSUPPORTED_NODE_BUILTINS
             .iter()
