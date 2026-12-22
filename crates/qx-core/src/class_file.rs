@@ -899,21 +899,28 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
     }
 
     fn symbol_or_prefix_known(&self, name: &str) -> bool {
+        if name == self.class_name
+            || (name.starts_with(&self.class_name)
+                && name.as_bytes().get(self.class_name.len()) == Some(&b'.'))
+        {
+            return true;
+        }
         let mut cur = name;
         loop {
-            if let Some(info) = self.symbols.get_symbol_type(cur)
-                && matches!(
-                    info.symbol_type,
-                    SymbolType::Class | SymbolType::Package | SymbolType::Member
-                )
-            {
+            if self.global_symbols.contains(cur) || self.is_ignored(cur) {
                 return true;
             }
             match cur.rfind('.') {
                 Some(pos) => cur = &cur[..pos],
-                None => return false,
+                None => break,
             }
         }
+        self.symbols.get_symbol_type(name).is_some_and(|info| {
+            matches!(
+                info.symbol_type,
+                SymbolType::Class | SymbolType::Package | SymbolType::Member
+            )
+        })
     }
 
     fn is_ignored(&self, name: &str) -> bool {
@@ -2661,6 +2668,49 @@ mod tests {
         assert!(code.contains("demo.App.superclass.prototype.main.call(this"), "missing member base rewrite: {code}");
         assert!(code.contains("__secret__P_2_0"), "missing private mangle: {code}");
         assert!(code.contains("demo.App.$$dbClassInfo = $$dbClassInfo;"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flags_unresolved_symbol_under_known_package() {
+        let (dir, symbols) = make_temp_symbols();
+        let src = r#"
+            qx.Class.define("demo.App", {
+                extend: qx.core.Object,
+                members: {
+                    main: function () {
+                        new demo.missing.Widget();
+                        console.log(demo.App.prototype.foo);
+                        console.log(qx.$$loader.decodeUris);
+                        console.log(demo.Helper);
+                        console.log(demo);
+                    }
+                }
+            });
+        "#;
+        let opts = CompileOptions::default();
+        let res = compile_class(
+            src,
+            &dir.join("source/class/demo/App.js"),
+            "demo.App",
+            "demo",
+            &symbols,
+            &opts,
+            None,
+        )
+        .expect("compile");
+
+        let unresolved: Vec<&str> = res
+            .db_class_info
+            .markers
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|m| m.msg_id == "qx.tool.compiler.symbol.unresolved")
+            .filter_map(|m| m.args.as_ref()?.first()?.as_str())
+            .collect();
+
+        assert_eq!(unresolved, vec!["demo.missing.Widget"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

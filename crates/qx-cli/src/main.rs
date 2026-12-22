@@ -1,11 +1,15 @@
-use clap::{Parser, Subcommand};
+mod serve;
+
+use clap::{Args, Parser, Subcommand};
 use indexmap::IndexMap;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use qx_core::bundle::{bundle_commonjs, BundleRequest};
 use qx_core::class_file::{
     apply_indirect_load_dependencies, compile_classes_parallel, CompileOptions,
 };
-use qx_core::compiler::{compile_project, deploy_project, BuildOptions, DeployOptions};
+use qx_core::compiler::{
+    compile_project, deploy_project, BuildOptions, CompileSummary, DeployOptions,
+};
 use qx_core::config::discover_project_libraries;
 use qx_core::db::{Database, DbClassInfo};
 use qx_core::library::{LibrarySymbolTable, SymbolType};
@@ -23,7 +27,7 @@ use std::time::{Duration, Instant};
 #[command(
     name = "qx-rs",
     version,
-    about = "Fast Rust compiler for Qooxdoo 7.9.4 projects (compile, deploy, meta)"
+    about = "Fast Rust compiler for Qooxdoo 7.9.4 projects (compile, deploy, serve, meta)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -79,99 +83,25 @@ enum Commands {
     },
     /// Standalone compile (zero Node.js) for source or build targets
     Compile {
-        /// Path to the Qooxdoo project directory
-        #[arg(default_value = ".")]
-        project_dir: PathBuf,
-        /// Config file path (default: <project_dir>/compile.json)
-        #[arg(short = 'c', long)]
-        config_file: Option<PathBuf>,
-        /// Target type: source or build (defaults to compile.json's defaultTarget)
-        #[arg(short = 't', long)]
-        target: Option<String>,
-        /// Prefix applied to the target's output path
-        #[arg(long)]
-        output_path_prefix: Option<PathBuf>,
-        /// Compile for the given locale(s) (repeatable)
-        #[arg(short = 'l', long = "locale")]
-        locales: Vec<String>,
-        /// Override environment setting (repeatable, key=value)
-        #[arg(long = "set-env")]
-        set_env: Vec<String>,
-        /// Application name(s) to compile (comma-separated)
-        #[arg(long)]
-        app_name: Option<String>,
-        /// Override application class
-        #[arg(long)]
-        app_class: Option<String>,
-        /// Override application theme class
-        #[arg(long)]
-        app_theme: Option<String>,
-        /// Compile only applications belonging to this group
-        #[arg(long)]
-        app_group: Option<String>,
+        #[command(flatten)]
+        args: CompileArgs,
         /// Watch source files and recompile incrementally on change
         #[arg(short = 'w', long)]
         watch: bool,
-        /// Log changed file paths that trigger watch rebuilds
-        #[arg(long)]
-        watch_debug: bool,
-        /// Delete target output directory before compiling
-        #[arg(short = 'D', long)]
-        clean: bool,
-        /// Automatically erase output directory when environment or compiler version changes
-        #[arg(short = 'e', long, default_value_t = true, action = clap::ArgAction::Set)]
-        erase: bool,
-        /// Minification mode for build target: off, minify, or mangle
-        #[arg(short = 'm', long, default_value = "mangle", value_parser = ["off", "minify", "mangle"])]
-        minify: String,
-        /// Whether to mangle private identifiers (__foo)
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        mangle_privates: bool,
-        /// Save unminified index.js.unminified (build target only)
-        #[arg(short = 'u', long)]
-        save_unminified: bool,
-        /// Embed sourcesContent in source maps
-        #[arg(long)]
-        save_source_in_map: bool,
-        /// Emit source map paths relative to project directory
-        #[arg(long)]
-        source_map_relative_paths: bool,
-        /// Inline local external scripts (urisBefore) into index.js
-        #[arg(long)]
-        inline_external_scripts: bool,
-        /// Inject qx.$$createdAt metadata on objects
-        #[arg(long)]
-        add_created_at: bool,
-        /// Include stack traces in qx.$$createdAt metadata
-        #[arg(long)]
-        verbose_created_at: bool,
-        /// Write qx.libraryInfoMap into environment settings
-        #[arg(short = 'I', long, default_value_t = true, action = clap::ArgAction::Set)]
-        write_library_info: bool,
-        /// Write <app>/compile-info.json summary
-        #[arg(long)]
-        write_compile_info: bool,
-        /// Write all translation entries instead of only referenced msgids
-        #[arg(long)]
-        write_all_translations: bool,
-        /// Update source .po files with newly discovered translation strings
-        #[arg(long)]
-        update_po_files: bool,
-        /// Policy for library translation strings when updating .po files
-        #[arg(long, default_value = "ignore", value_parser = ["ignore", "untranslated", "all"])]
-        library_po: String,
-        /// Prefer local font files over CDNs
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        local_fonts: bool,
-        /// Treat compiler warnings and missing modules as fatal errors
-        #[arg(short = 'E', long)]
-        warn_as_error: bool,
-        /// Enable verbose progress logging
-        #[arg(short = 'v', long)]
-        verbose: bool,
-        /// Suppress normal progress output
-        #[arg(short = 'q', long)]
-        quiet: bool,
+    },
+    /// Compile, watch for changes, and serve the application over HTTP (zero Node.js)
+    Serve {
+        #[command(flatten)]
+        args: CompileArgs,
+        /// Port for the HTTP server to listen on (default: compile.json serve.listenPort or 8080)
+        #[arg(short = 'p', long)]
+        listen_port: Option<u16>,
+        /// Host/interface to bind the HTTP server to
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Show the startpage listing all applications (defaults to auto when no default app exists)
+        #[arg(short = 'S', long, num_args = 0..=1, default_missing_value = "true")]
+        show_startpage: Option<bool>,
     },
     /// Standalone build and deploy (zero Node.js)
     Deploy {
@@ -253,6 +183,142 @@ enum Commands {
     },
 }
 
+#[derive(Args)]
+struct CompileArgs {
+    /// Path to the Qooxdoo project directory
+    #[arg(default_value = ".")]
+    project_dir: PathBuf,
+    /// Config file path (default: <project_dir>/compile.json)
+    #[arg(short = 'c', long)]
+    config_file: Option<PathBuf>,
+    /// Target type: source or build (defaults to compile.json's defaultTarget)
+    #[arg(short = 't', long)]
+    target: Option<String>,
+    /// Prefix applied to the target's output path
+    #[arg(long)]
+    output_path_prefix: Option<PathBuf>,
+    /// Compile for the given locale(s) (repeatable)
+    #[arg(short = 'l', long = "locale")]
+    locales: Vec<String>,
+    /// Override environment setting (repeatable, key=value)
+    #[arg(long = "set-env")]
+    set_env: Vec<String>,
+    /// Application name(s) to compile (comma-separated)
+    #[arg(long)]
+    app_name: Option<String>,
+    /// Override application class
+    #[arg(long)]
+    app_class: Option<String>,
+    /// Override application theme class
+    #[arg(long)]
+    app_theme: Option<String>,
+    /// Compile only applications belonging to this group
+    #[arg(long)]
+    app_group: Option<String>,
+    /// Log changed file paths that trigger watch rebuilds
+    #[arg(long)]
+    watch_debug: bool,
+    /// Delete target output directory before compiling
+    #[arg(short = 'D', long)]
+    clean: bool,
+    /// Automatically erase output directory when environment or compiler version changes
+    #[arg(short = 'e', long, default_value_t = true, action = clap::ArgAction::Set)]
+    erase: bool,
+    /// Minification mode for build target: off, minify, or mangle
+    #[arg(short = 'm', long, default_value = "mangle", value_parser = ["off", "minify", "mangle"])]
+    minify: String,
+    /// Whether to mangle private identifiers (__foo)
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    mangle_privates: bool,
+    /// Save unminified index.js.unminified (build target only)
+    #[arg(short = 'u', long)]
+    save_unminified: bool,
+    /// Embed sourcesContent in source maps
+    #[arg(long)]
+    save_source_in_map: bool,
+    /// Emit source map paths relative to project directory
+    #[arg(long)]
+    source_map_relative_paths: bool,
+    /// Inline local external scripts (urisBefore) into index.js
+    #[arg(long)]
+    inline_external_scripts: bool,
+    /// Inject qx.$$createdAt metadata on objects
+    #[arg(long)]
+    add_created_at: bool,
+    /// Include stack traces in qx.$$createdAt metadata
+    #[arg(long)]
+    verbose_created_at: bool,
+    /// Write qx.libraryInfoMap into environment settings
+    #[arg(short = 'I', long, default_value_t = true, action = clap::ArgAction::Set)]
+    write_library_info: bool,
+    /// Write <app>/compile-info.json summary
+    #[arg(long)]
+    write_compile_info: bool,
+    /// Write all translation entries instead of only referenced msgids
+    #[arg(long)]
+    write_all_translations: bool,
+    /// Update source .po files with newly discovered translation strings
+    #[arg(long)]
+    update_po_files: bool,
+    /// Policy for library translation strings when updating .po files
+    #[arg(long, default_value = "ignore", value_parser = ["ignore", "untranslated", "all"])]
+    library_po: String,
+    /// Prefer local font files over CDNs
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    local_fonts: bool,
+    /// Treat compiler warnings and missing modules as fatal errors
+    #[arg(short = 'E', long)]
+    warn_as_error: bool,
+    /// Enable verbose progress logging
+    #[arg(short = 'v', long)]
+    verbose: bool,
+    /// Suppress normal progress output
+    #[arg(short = 'q', long)]
+    quiet: bool,
+}
+
+impl CompileArgs {
+    fn to_build_options(&self) -> Result<BuildOptions, String> {
+        let env_overrides = parse_set_env(&self.set_env)?;
+        Ok(BuildOptions {
+            project_dir: self.project_dir.clone(),
+            config_file: self.config_file.clone(),
+            target: self.target.clone(),
+            out_dir_override: None,
+            output_path_prefix: self.output_path_prefix.clone(),
+            locales_override: if self.locales.is_empty() {
+                None
+            } else {
+                Some(self.locales.clone())
+            },
+            env_overrides,
+            app_names: parse_app_names(self.app_name.as_deref()),
+            app_class_override: self.app_class.clone(),
+            app_theme_override: self.app_theme.clone(),
+            app_group: self.app_group.clone(),
+            clean: self.clean,
+            erase: self.erase,
+            minify: self.minify.clone(),
+            mangle_privates: self.mangle_privates,
+            save_unminified: self.save_unminified,
+            save_source_in_map: self.save_source_in_map,
+            source_map_relative_paths: self.source_map_relative_paths,
+            inline_external_scripts: self.inline_external_scripts,
+            add_created_at: self.add_created_at,
+            verbose_created_at: self.verbose_created_at,
+            write_library_info: self.write_library_info,
+            write_compile_info: self.write_compile_info,
+            write_all_translations: self.write_all_translations,
+            update_po_files: self.update_po_files,
+            library_po: self.library_po.clone(),
+            local_fonts: self.local_fonts,
+            warn_as_error: self.warn_as_error,
+            verbose: self.verbose,
+            quiet: self.quiet,
+        })
+    }
+}
+
 fn parse_env_value(raw: &str) -> Value {
     match raw {
         "true" => Value::Bool(true),
@@ -323,87 +389,34 @@ fn main() -> ExitCode {
             out,
             prefix,
         } => run_bundle(&project_dir, &db, &out, prefix.as_deref()),
-        Commands::Compile {
-            project_dir,
-            config_file,
-            target,
-            output_path_prefix,
-            locales,
-            set_env,
-            app_name,
-            app_class,
-            app_theme,
-            app_group,
-            watch,
-            watch_debug,
-            clean,
-            erase,
-            minify,
-            mangle_privates,
-            save_unminified,
-            save_source_in_map,
-            source_map_relative_paths,
-            inline_external_scripts,
-            add_created_at,
-            verbose_created_at,
-            write_library_info,
-            write_compile_info,
-            write_all_translations,
-            update_po_files,
-            library_po,
-            local_fonts,
-            warn_as_error,
-            verbose,
-            quiet,
-        } => {
-            let env_overrides = match parse_set_env(&set_env) {
-                Ok(m) => m,
+        Commands::Compile { args, watch } => {
+            let opts = match args.to_build_options() {
+                Ok(o) => o,
                 Err(e) => {
                     eprintln!("{e}");
                     return ExitCode::FAILURE;
                 }
             };
-            let opts = BuildOptions {
-                project_dir,
-                config_file,
-                target,
-                out_dir_override: None,
-                output_path_prefix,
-                locales_override: if locales.is_empty() {
-                    None
-                } else {
-                    Some(locales)
-                },
-                env_overrides,
-                app_names: parse_app_names(app_name.as_deref()),
-                app_class_override: app_class,
-                app_theme_override: app_theme,
-                app_group,
-                clean,
-                erase,
-                minify,
-                mangle_privates,
-                save_unminified,
-                save_source_in_map,
-                source_map_relative_paths,
-                inline_external_scripts,
-                add_created_at,
-                verbose_created_at,
-                write_library_info,
-                write_compile_info,
-                write_all_translations,
-                update_po_files,
-                library_po,
-                local_fonts,
-                warn_as_error,
-                verbose,
-                quiet,
-            };
             if watch {
-                run_watch(opts, watch_debug)
+                run_watch(opts, args.watch_debug)
             } else {
                 run_compile(&opts)
             }
+        }
+        Commands::Serve {
+            args,
+            listen_port,
+            host,
+            show_startpage,
+        } => {
+            let opts = match args.to_build_options() {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            run_serve(opts, args.watch_debug, host, listen_port, show_startpage)
         }
         Commands::Deploy {
             project_dir,
@@ -928,7 +941,7 @@ fn run_bundle(project_dir: &Path, db_path: &Path, out: &Path, prefix: Option<&st
     }
 }
 
-fn run_compile(opts: &BuildOptions) -> ExitCode {
+fn run_compile_returning_summary(opts: &BuildOptions) -> Result<CompileSummary, ExitCode> {
     match compile_project(opts) {
         Ok(summary) => {
             if !opts.quiet {
@@ -940,7 +953,7 @@ fn run_compile(opts: &BuildOptions) -> ExitCode {
                     summary.compiled_classes,
                     summary.total_classes
                 );
-                for app in summary.apps {
+                for app in &summary.apps {
                     println!(
                         "  - {:16} {} classes, {} resources, {} cjs modules, index.js = {:.2} KB",
                         app.name,
@@ -951,12 +964,19 @@ fn run_compile(opts: &BuildOptions) -> ExitCode {
                     );
                 }
             }
-            ExitCode::SUCCESS
+            Ok(summary)
         }
         Err(err) => {
             eprintln!("compile error: {err}");
-            ExitCode::FAILURE
+            Err(ExitCode::FAILURE)
         }
+    }
+}
+
+fn run_compile(opts: &BuildOptions) -> ExitCode {
+    match run_compile_returning_summary(opts) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(code) => code,
     }
 }
 
@@ -983,14 +1003,103 @@ fn run_watch(mut opts: BuildOptions, watch_debug: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    opts.project_dir = project_dir.clone();
+    opts.project_dir = project_dir;
 
     let _ = run_compile(&opts);
     // Subsequent watch rebuilds are always incremental.
     opts.clean = false;
 
+    run_watch_loop(opts, watch_debug, None)
+}
+
+fn run_serve(
+    mut opts: BuildOptions,
+    watch_debug: bool,
+    host: String,
+    listen_port: Option<u16>,
+    show_startpage: Option<bool>,
+) -> ExitCode {
+    let project_dir = match fs::canonicalize(&opts.project_dir) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("invalid project dir: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    opts.project_dir = project_dir.clone();
+
+    let summary = match run_compile_returning_summary(&opts) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+
+    let port = listen_port.or(summary.serve_listen_port).unwrap_or(8080);
+    let initial_state = serve::ServeState::from_summary(&project_dir, &summary, show_startpage);
+    let handle = match serve::start_server(&host, port, initial_state) {
+        Ok(h) => h,
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            eprintln!("Web server cannot start because port {port} is already in use");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("Error when starting web server: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if !opts.quiet {
+        let display_host = if host == "127.0.0.1" || host == "0.0.0.0" {
+            "localhost"
+        } else {
+            host.as_str()
+        };
+        println!(
+            "Web server started, please browse to http://{display_host}:{}",
+            handle.addr.port()
+        );
+    }
+
+    // Subsequent watch rebuilds are always incremental.
+    opts.clean = false;
+
+    let state_ref = std::sync::Arc::clone(&handle.state);
+    let project_dir_cb = project_dir;
+    let on_rebuild = Box::new(move |new_summary: &CompileSummary| {
+        let next = serve::ServeState::from_summary(&project_dir_cb, new_summary, show_startpage);
+        if let Ok(mut guard) = state_ref.write() {
+            *guard = next;
+        }
+    });
+
+    run_watch_loop(opts, watch_debug, Some(on_rebuild))
+}
+
+fn is_relevant_watch_event(kind: &notify::EventKind) -> bool {
+    match kind {
+        notify::EventKind::Create(_) | notify::EventKind::Remove(_) => true,
+        notify::EventKind::Modify(notify::event::ModifyKind::Metadata(
+            notify::event::MetadataKind::AccessTime,
+        )) => false,
+        notify::EventKind::Modify(_) => true,
+        notify::EventKind::Access(notify::event::AccessKind::Close(
+            notify::event::AccessMode::Write,
+        )) => true,
+        _ => false,
+    }
+}
+
+fn run_watch_loop(
+    opts: BuildOptions,
+    watch_debug: bool,
+    on_rebuild: Option<Box<dyn Fn(&CompileSummary)>>,
+) -> ExitCode {
+    let project_dir = opts.project_dir.clone();
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
-    let mut watcher: RecommendedWatcher = match notify::recommended_watcher(move |res| {
+    let mut watcher: RecommendedWatcher = match notify::recommended_watcher(move |res: notify::Result<Event>| {
+        match &res {
+            Ok(ev) if !is_relevant_watch_event(&ev.kind) => return,
+            _ => {}
+        }
         let _ = tx.send(res);
     }) {
         Ok(w) => w,
@@ -1052,6 +1161,9 @@ fn run_watch(mut opts: BuildOptions, watch_debug: bool) -> ExitCode {
                 }
             }
         }
+        if changed.is_empty() {
+            continue;
+        }
         // Coalesce burst events within the debounce window.
         let deadline = Instant::now() + debounce;
         loop {
@@ -1079,7 +1191,11 @@ fn run_watch(mut opts: BuildOptions, watch_debug: bool) -> ExitCode {
                 println!("[watch] changed: {}", p.display());
             }
         }
-        let _ = run_compile(&opts);
+        if let Ok(new_summary) = run_compile_returning_summary(&opts)
+            && let Some(cb) = &on_rebuild
+        {
+            cb(&new_summary);
+        }
     }
 
     ExitCode::SUCCESS
@@ -1154,5 +1270,22 @@ mod tests {
             Some(&Value::String("Tango".to_string()))
         );
         assert!(parse_set_env(&["no_equals".to_string()]).is_err());
+    }
+
+    #[test]
+    fn filters_watch_event_kinds() {
+        use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
+        use notify::EventKind;
+
+        assert!(!is_relevant_watch_event(&EventKind::Access(AccessKind::Open(AccessMode::Any))));
+        assert!(!is_relevant_watch_event(&EventKind::Access(AccessKind::Close(AccessMode::Read))));
+        assert!(!is_relevant_watch_event(&EventKind::Access(AccessKind::Read)));
+        assert!(!is_relevant_watch_event(&EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))));
+
+        assert!(is_relevant_watch_event(&EventKind::Create(CreateKind::File)));
+        assert!(is_relevant_watch_event(&EventKind::Remove(RemoveKind::File)));
+        assert!(is_relevant_watch_event(&EventKind::Modify(ModifyKind::Data(DataChange::Content))));
+        assert!(is_relevant_watch_event(&EventKind::Modify(ModifyKind::Name(RenameMode::Any))));
+        assert!(is_relevant_watch_event(&EventKind::Access(AccessKind::Close(AccessMode::Write))));
     }
 }

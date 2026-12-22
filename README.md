@@ -1,8 +1,8 @@
 # qx-rs
 
-A fast, standalone **Rust compiler** for Qooxdoo 7.9.4 projects (`compile`, `deploy`, and `meta`).
+A fast, standalone **Rust compiler** for Qooxdoo 7.9.4 projects (`compile`, `deploy`, `serve`, and `meta`).
 
-`qx-rs` focuses strictly on compilation, bundling, minification, API metadata generation, and deployment — eliminating Node.js/Babel/Terser/Browserify overhead during builds. For non-compiler commands (`qx pkg`, `qx serve`, `qx test`, `qx lint`, `qx migrate`, `qx create`), continue using the standard `qx` CLI.
+`qx-rs` focuses strictly on compilation, bundling, minification, API metadata generation, dev serving, and deployment — eliminating Node.js/Babel/Terser/Browserify overhead during builds. For non-compiler commands (`qx pkg`, `qx test`, `qx lint`, `qx migrate`, `qx create`), continue using the standard `qx` CLI.
 
 ---
 
@@ -11,7 +11,7 @@ A fast, standalone **Rust compiler** for Qooxdoo 7.9.4 projects (`compile`, `dep
 | Crate | Purpose |
 | :--- | :--- |
 | `crates/qx-core` | Pure-Rust compiler engine (no Node/N-API deps): library/manifest scanner (`json5`), `oxc` AST env-folding + Qooxdoo rewriter (`rayon` parallel), dependency graph solver, `rolldown` CommonJS/ESM bundler, `imagesize` resource sync, `.po` + CLDR (`quick-xml`) i18n, `MetaDatabase` + native `qxl.apiviewer` generator, boot loader emitter, `oxc_minifier`, and `deploy`. |
-| `crates/qx-cli` | Standalone `qx-rs` binary (`clap` + `notify` watcher). |
+| `crates/qx-cli` | Standalone `qx-rs` binary (`clap` + `notify` watcher + built-in HTTP dev server). |
 
 Key Rust dependencies: `oxc` (`=0.158.0`), `rolldown` (`=1.3.2`), `rayon`, `indexmap`, `imagesize`, `quick-xml`, `json5`, `notify` (`7`).
 
@@ -61,6 +61,9 @@ qx-rs compile --target build --clean
 
 # Production build + deploy with source maps (replaces `qx deploy --source-maps --clean --out compiled/dist`)
 qx-rs deploy --source-maps --clean --out compiled/dist
+
+# Continuous watch-compile + local HTTP dev server (default port 8080 or compile.json serve.listenPort)
+qx-rs serve --listen-port 8080
 
 # Generate compiled/meta/*.json and compiled/meta/db.json only
 qx-rs meta
@@ -128,6 +131,18 @@ Measured via `bench/bench.py` (clean builds, `--clean` on every target):
 | `--verbose` | `-v` | `false` | Enable verbose progress logging |
 | `--quiet` | `-q` | `false` | Suppress normal progress output |
 
+### `qx-rs serve [project_dir]`
+
+Runs an initial compile, starts a zero-dependency local HTTP/1.1 dev server (with permissive dev CORS/CSP headers), and continues watching source files for incremental rebuilds. Accepts all `qx-rs compile` flags (except `--watch`, which is always enabled) plus:
+
+| Option | Short | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `--listen-port <port>` | `-p` | `compile.json` `serve.listenPort` or `8080` | Port to listen on |
+| `--host <addr>` | — | `127.0.0.1` | Host/interface to bind |
+| `--show-startpage [bool]` | `-S` | auto | Serve the built-in startpage listing compiled apps (auto-enabled when no single default browser app exists) |
+
+Also exposes `/serve.api/apps.json` with compiled target and application metadata. Note: custom JS `compile.js` Express middleware hooks (`beforeStart` / `afterStart`) are not executed.
+
 ### `qx-rs deploy [project_dir] --out <dir>`
 
 Supports `--out` (`-o`), `--source-maps` (`-m`), `--clean` (`-D`), `--erase` (`-e`), `--config-file` (`-c`), `--output-path-prefix`, `--locale` (`-l`), `--set-env`, `--app-name`, `--app-class`, `--app-theme`, `--app-group`, `--save-source-in-map`, `--source-map-relative-paths`, `--inline-external-scripts`, `--mangle-privates`, `--write-compile-info`, `--write-all-translations`, `--local-fonts`, `--verbose` (`-v`), and `--quiet` (`-q`).
@@ -149,6 +164,7 @@ The following `qx` flags and commands are **intentionally not implemented yet** 
 - `--feedback` (`-f`) — terminal gauge progress bar.
 - `--machine-readable` (`-M`) — structured JSON diagnostic output.
 - `--colorize` — ANSI color toggle.
+- Node applications (`"type": "node"`) and target `"application-types"` filtering — all applications in `compile.json` are currently bundled for the browser, so Node-only apps (such as `qxl.apiviewer`'s `createclassdb`) warn on Node built-ins like `fs` / `child_process`; pass `--app-name <browser_app>` if needed.
 - Custom JS `compile.js` plugin hooks (see [Custom JS `compile.js` Plugin Hooks](#custom-js-compilejs-plugin-hooks) below).
 
 ### Custom JS `compile.js` Plugin Hooks
@@ -169,13 +185,10 @@ The upstream `qooxdoo/qooxdoo` (`@qooxdoo/framework`) repository includes compil
 
 ### Non-Compiler `qx` Commands (use `qx`)
 - `qx pkg` (`update`, `install`, `upgrade`)
-- `qx serve` (dev HTTP server)
 - `qx test`, `qx lint`, `qx migrate`, `qx create`
 
 ---
 
 ## Known Notes
 
-- **Duplicate `three.js` warning**: When bundling `desk-ui`, `THREE.WARNING: Multiple instances of Three.js being imported.` appears in the browser console because both `three` CJS and `three.module.js`/`three.core.js` ESM are resolved into the bundle. Tracked separately as a candidate bundler/upstream investigation rather than a blocker for `qx-rs`.
-- **`unload` permissions policy message**: Logged by Qooxdoo 7.9.4's own `qx.event.handler.Window._initWindowObserver` in modern Chrome.
-- **`com/package.html` and `qxl/package.html` 404s in `apiviewer`**: Upstream `UploadMgr` (`com`) and `qxl.dialog`/`qxl.apiviewer` (`qxl`) do not ship top-level `__init__.js` files, matching stock Qooxdoo `CreateClassDb.js` behavior.
+- **`qx_packages/` must be installed first (`qx pkg install`)**: `qx-rs` does not auto-download Qooxdoo packages. If a project lists dependencies in `qx-lock.json` (e.g. `qxl.versionlabel`, `deprecated.qx.io.remote`) that are not yet installed under `qx_packages/`, `qx-rs` emits `warning: Missing library ... — run 'qx pkg install'` and unresolved-symbol warnings (for example, `qxl.versionlabel.VersionLabel` in standalone `qxl.apiviewer` or `qxl.demobrowser`). Run `qx pkg install` once, then compile/serve with `qx-rs`.

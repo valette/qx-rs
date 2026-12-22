@@ -4,7 +4,9 @@ use crate::class_file::{
     apply_indirect_load_dependencies, compile_class, default_environment_constants, ClassFileError,
     CompileOptions, PrivateMangling,
 };
-use crate::config::{discover_project_libraries, ApplicationConfig, CompileJson, ConfigError};
+use crate::config::{
+    discover_project_libraries_detailed, ApplicationConfig, CompileJson, ConfigError,
+};
 use crate::db::{Database, DbClassInfo, ManglePrefixes};
 use crate::dep_graph::{calc_dependencies, expand_classnames};
 use crate::diagnostics::{format_marker, format_missing_module};
@@ -114,6 +116,12 @@ impl Default for BuildOptions {
 #[derive(Debug, Clone)]
 pub struct AppBuildSummary {
     pub name: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub app_class: String,
+    pub app_type: String,
+    pub output_path: String,
+    pub is_default: bool,
     pub class_count: usize,
     pub resource_count: usize,
     pub bundled_modules: usize,
@@ -127,6 +135,7 @@ pub struct CompileSummary {
     pub compiled_classes: usize,
     pub total_classes: usize,
     pub apps: Vec<AppBuildSummary>,
+    pub serve_listen_port: Option<u16>,
     pub elapsed_ms: f64,
 }
 
@@ -639,7 +648,24 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
     fs::create_dir_all(&output_dir)?;
     let _ = fs::write(&fp_path, &env_fingerprint);
 
-    let lib_dirs = discover_project_libraries(&project_dir)?;
+    let discovered = discover_project_libraries_detailed(&project_dir)?;
+    let lib_dirs = discovered.dirs;
+    let missing_libraries = discovered.missing;
+    let mut total_diagnostics = 0usize;
+    for lib in &missing_libraries {
+        total_diagnostics += 1;
+        if !opts.quiet {
+            let label = lib
+                .uri
+                .as_deref()
+                .or(lib.name.as_deref())
+                .unwrap_or(lib.path.as_str());
+            eprintln!(
+                "warning: Missing library '{label}' at '{}' (from qx-lock.json) — run 'qx pkg install'",
+                lib.path
+            );
+        }
+    }
     let symbols = LibrarySymbolTable::from_library_dirs(&lib_dirs)?;
 
     let db_path = output_dir.join("db.json");
@@ -753,7 +779,6 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
 
     let mut app_summaries = Vec::new();
     let mut wrote_root_html = false;
-    let mut total_diagnostics = 0usize;
     let mut printed_classes: HashSet<String> = HashSet::new();
 
     for app in selected_apps {
@@ -1207,7 +1232,9 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
             );
             fs::write(app_out_dir.join("index.html"), rendered)?;
         }
-        if app.default == Some(true) || !wrote_root_html {
+        let is_default =
+            app.default == Some(true) || app.write_index_html_to_root == Some(true);
+        if is_default || !wrote_root_html {
             let root_app_path = format!("{app_dir_name}/");
             let root_html = render_index_html(
                 html_tmpl,
@@ -1224,6 +1251,15 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
 
         app_summaries.push(AppBuildSummary {
             name: app.name.clone(),
+            title: app.title.clone().unwrap_or_else(|| app.name.clone()),
+            description: app.description.clone(),
+            app_class: app_class.to_string(),
+            app_type: app
+                .app_type
+                .clone()
+                .unwrap_or_else(|| "browser".to_string()),
+            output_path: app_dir_name.to_string(),
+            is_default,
             class_count: dep_res.load_order.len(),
             resource_count,
             bundled_modules,
@@ -1243,6 +1279,7 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
         compiled_classes,
         total_classes,
         apps: app_summaries,
+        serve_listen_port: cfg.serve.as_ref().and_then(|s| s.listen_port),
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     })
 }

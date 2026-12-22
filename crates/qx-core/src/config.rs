@@ -58,24 +58,45 @@ impl QxLock {
     }
 }
 
-/// Discovers all library directories for a Qooxdoo project:
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingLibrary {
+    pub name: Option<String>,
+    pub path: String,
+    pub uri: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredLibraries {
+    pub dirs: Vec<PathBuf>,
+    pub missing: Vec<MissingLibrary>,
+}
+
+/// Discovers all library directories for a Qooxdoo project and reports any
+/// `qx-lock.json` entries whose `Manifest.json` is missing on disk.
 /// 1. `project_dir` itself (if `Manifest.json` exists)
 /// 2. Every `path` entry from `qx-lock.json` (resolved relative to `project_dir`)
 /// 3. `project_dir/node_modules/@qooxdoo/framework` (if `Manifest.json` exists)
 ///
 /// Deduplicates by canonical path while preserving discovery order.
-pub fn discover_project_libraries(project_dir: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+pub fn discover_project_libraries_detailed(
+    project_dir: &Path,
+) -> Result<DiscoveredLibraries, ConfigError> {
     let mut dirs = Vec::new();
+    let mut missing = Vec::new();
     let mut seen = HashSet::new();
 
-    let push_if_manifest = |candidate: PathBuf, dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>| {
-        if candidate.join("Manifest.json").is_file() {
-            let key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-            if seen.insert(key.clone()) {
-                dirs.push(key);
+    let push_if_manifest =
+        |candidate: PathBuf, dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>| -> bool {
+            if candidate.join("Manifest.json").is_file() {
+                let key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+                if seen.insert(key.clone()) {
+                    dirs.push(key);
+                }
+                true
+            } else {
+                false
             }
-        }
-    };
+        };
 
     push_if_manifest(project_dir.to_path_buf(), &mut dirs, &mut seen);
 
@@ -83,14 +104,30 @@ pub fn discover_project_libraries(project_dir: &Path) -> Result<Vec<PathBuf>, Co
     if lock_path.is_file() {
         let lock = QxLock::load_from_file(&lock_path)?;
         for lib in lock.libraries {
-            push_if_manifest(project_dir.join(&lib.path), &mut dirs, &mut seen);
+            if !push_if_manifest(project_dir.join(&lib.path), &mut dirs, &mut seen) {
+                missing.push(MissingLibrary {
+                    name: lib.library_name,
+                    path: lib.path,
+                    uri: lib.uri,
+                });
+            }
         }
     }
 
     let framework_dir = project_dir.join("node_modules/@qooxdoo/framework");
     push_if_manifest(framework_dir, &mut dirs, &mut seen);
 
-    Ok(dirs)
+    Ok(DiscoveredLibraries { dirs, missing })
+}
+
+/// Discovers all library directories for a Qooxdoo project:
+/// 1. `project_dir` itself (if `Manifest.json` exists)
+/// 2. Every `path` entry from `qx-lock.json` (resolved relative to `project_dir`)
+/// 3. `project_dir/node_modules/@qooxdoo/framework` (if `Manifest.json` exists)
+///
+/// Deduplicates by canonical path while preserving discovery order.
+pub fn discover_project_libraries(project_dir: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+    discover_project_libraries_detailed(project_dir).map(|d| d.dirs)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -107,6 +144,14 @@ pub struct CompileJson {
     pub environment: IndexMap<String, Value>,
     #[serde(default)]
     pub applications: Vec<ApplicationConfig>,
+    #[serde(default)]
+    pub serve: Option<ServeConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ServeConfig {
+    #[serde(rename = "listenPort", default)]
+    pub listen_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -127,6 +172,8 @@ pub struct ApplicationConfig {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
     pub group: Option<Vec<String>>,
     #[serde(rename = "type", default)]
     pub app_type: Option<String>,
@@ -134,6 +181,8 @@ pub struct ApplicationConfig {
     pub boot_path: Option<String>,
     #[serde(default)]
     pub default: Option<bool>,
+    #[serde(rename = "writeIndexHtmlToRoot", default)]
+    pub write_index_html_to_root: Option<bool>,
     #[serde(default)]
     pub deploy: Option<bool>,
     #[serde(rename = "outputPath", default)]
@@ -164,5 +213,53 @@ impl CompileJson {
             path: path.to_path_buf(),
             source,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn reports_missing_qx_lock_libraries() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx_rs_cfg_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Manifest.json"),
+            r#"{"info":{"name":"demo","version":"1.0.0"},"provides":{"namespace":"demo","class":"source/class"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("qx-lock.json"),
+            r#"{
+                "version": "2",
+                "libraries": [
+                    {
+                        "library_name": "versionlabel",
+                        "path": "qx_packages/qooxdoo_qxl_versionlabel_v2_0_2",
+                        "uri": "qooxdoo/qxl.versionlabel"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let discovered = discover_project_libraries_detailed(&dir).expect("discover");
+        assert_eq!(discovered.dirs.len(), 1);
+        assert_eq!(
+            discovered.missing,
+            vec![MissingLibrary {
+                name: Some("versionlabel".to_string()),
+                path: "qx_packages/qooxdoo_qxl_versionlabel_v2_0_2".to_string(),
+                uri: Some("qooxdoo/qxl.versionlabel".to_string()),
+            }]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
