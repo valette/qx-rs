@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "qx-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "clap",
  "indexmap",
@@ -1926,7 +1926,7 @@ dependencies = [
 
 [[package]]
 name = "qx-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "imagesize",
  "indexmap",
