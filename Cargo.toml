@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 license = "MIT"
 
@@ -20,6 +20,7 @@ rayon = "1"
 indexmap = { version = "2", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 oxc = { version = "=0.158.0", features = ["ast_visit", "codegen", "minifier", "semantic", "transformer"] }
+oxc_sourcemap = "=9.0.0"
 rolldown = "=1.3.2"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 imagesize = "0.13"

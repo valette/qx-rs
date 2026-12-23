@@ -15,6 +15,7 @@ use crate::library::{LibraryError, LibrarySymbolTable};
 use crate::minify::{minify_js, MinifyError, MinifyOptions};
 use crate::resources::{build_font_bootstrap, sync_and_collect_resources};
 use indexmap::IndexMap;
+use oxc_sourcemap::{ConcatSourceMapBuilder, SourceMap};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -281,7 +282,18 @@ fn render_loader(
     pre_boot_code: &str,
     boot_part: Option<&str>,
 ) -> String {
+    render_loader_with_boot_offset(template, map, pre_boot_code, boot_part).0
+}
+
+fn render_loader_with_boot_offset(
+    template: &str,
+    map: &IndexMap<&str, Value>,
+    pre_boot_code: &str,
+    boot_part: Option<&str>,
+) -> (String, u32) {
     let mut out = String::with_capacity(template.len() + boot_part.map_or(0, |b| b.len()));
+    let mut boot_offset: u32 = 0;
+    let mut found_boot = false;
     for raw_line in template.lines() {
         // Match BootJs.js:176: force delayDefer: true
         if raw_line.trim_start().starts_with("delayDefer:") && raw_line.contains("false") {
@@ -300,6 +312,10 @@ fn render_loader(
             };
             let key = &raw_line[start + 2..start + 2 + rel_end];
             if key == "BootPart" {
+                if !found_boot {
+                    boot_offset = out.bytes().filter(|&b| b == b'\n').count() as u32;
+                    found_boot = true;
+                }
                 out.push_str(boot_part.unwrap_or(""));
             } else if key == "PreBootCode" {
                 out.push_str(pre_boot_code);
@@ -313,7 +329,42 @@ fn render_loader(
         out.push_str(&raw_line[cursor..]);
         out.push('\n');
     }
-    out
+    (out, boot_offset)
+}
+
+fn compose_build_source_map(
+    min_map_json: Option<&str>,
+    class_maps: &[(PathBuf, u32)],
+    boot_base_line: u32,
+) -> Option<String> {
+    if class_maps.is_empty() {
+        return min_map_json.map(|s| s.to_string());
+    }
+    let mut concat = ConcatSourceMapBuilder::default();
+    let mut added_any = false;
+    for (map_path, rel_line) in class_maps {
+        let Ok(raw) = fs::read_to_string(map_path) else {
+            continue;
+        };
+        let Ok(sm) = SourceMap::from_json_string(&raw) else {
+            continue;
+        };
+        concat.add_sourcemap_owned(sm.into_owned(), boot_base_line + *rel_line);
+        added_any = true;
+    }
+    if !added_any {
+        return min_map_json.map(|s| s.to_string());
+    }
+    let concat_map = concat.into_sourcemap();
+    let composed = if let Some(min_json) = min_map_json {
+        match SourceMap::from_json_string(min_json) {
+            Ok(min_map) => min_map.compose(concat_map),
+            Err(_) => concat_map,
+        }
+    } else {
+        concat_map
+    };
+    Some(composed.to_json_string())
 }
 
 const DEFAULT_INDEX_HTML: &str = r#"<!DOCTYPE html>
@@ -1063,21 +1114,28 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
             let mut boot_part = String::with_capacity(
                 polyfill_code.len() + cjs_code.len() + pkg_js.len() + dep_res.load_order.len() * 1024,
             );
-            boot_part.push_str(&polyfill_code);
-            boot_part.push('\n');
+            let mut boot_line: u32 = 0;
+            let mut class_maps: Vec<(PathBuf, u32)> = Vec::with_capacity(dep_res.load_order.len());
+            let push_chunk = |buf: &mut String, line: &mut u32, text: &str| {
+                buf.push_str(text);
+                buf.push('\n');
+                *line += text.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+            };
+            push_chunk(&mut boot_part, &mut boot_line, &polyfill_code);
             if !cjs_code.is_empty() {
-                boot_part.push_str(&cjs_code);
-                boot_part.push('\n');
+                push_chunk(&mut boot_part, &mut boot_line, &cjs_code);
             }
-            boot_part.push_str(&pkg_js);
-            boot_part.push('\n');
+            push_chunk(&mut boot_part, &mut boot_line, &pkg_js);
             for cls in &dep_res.load_order {
                 let p = output_dir
                     .join("transpiled")
                     .join(format!("{}.js", cls.replace('.', "/")));
-                if let Ok(s) = fs::read_to_string(p) {
-                    boot_part.push_str(&s);
-                    boot_part.push('\n');
+                if let Ok(s) = fs::read_to_string(&p) {
+                    let map_p = PathBuf::from(format!("{}.map", p.display()));
+                    if map_p.is_file() {
+                        class_maps.push((map_p, boot_line));
+                    }
+                    push_chunk(&mut boot_part, &mut boot_line, &s);
                 }
             }
 
@@ -1086,7 +1144,11 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
                 unmin.push_str(&inlined_external_js);
                 unmin.push('\n');
             }
-            unmin.push_str(&render_loader(&loader_tmpl, &map, &font_bootstrap, Some(&boot_part)));
+            let loader_prefix_lines = unmin.bytes().filter(|&b| b == b'\n').count() as u32;
+            let (rendered_loader, boot_offset_in_loader) =
+                render_loader_with_boot_offset(&loader_tmpl, &map, &font_bootstrap, Some(&boot_part));
+            unmin.push_str(&rendered_loader);
+            let boot_base_line = loader_prefix_lines + boot_offset_in_loader;
 
             if opts.save_unminified {
                 fs::write(app_out_dir.join("index.js.unminified"), &unmin)?;
@@ -1101,7 +1163,11 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
                         source_map: true,
                     },
                 )?;
-                if let Some(m) = mres.map {
+                if let Some(m) = compose_build_source_map(
+                    mres.map.as_deref(),
+                    &class_maps,
+                    boot_base_line,
+                ) {
                     let processed = postprocess_source_map(
                         &m,
                         &project_dir,
@@ -1111,6 +1177,15 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
                     fs::write(app_out_dir.join("index.js.map"), processed)?;
                 }
                 format!("{}\n//# sourceMappingURL=index.js.map\n", mres.code)
+            } else if let Some(m) = compose_build_source_map(None, &class_maps, boot_base_line) {
+                let processed = postprocess_source_map(
+                    &m,
+                    &project_dir,
+                    opts.save_source_in_map,
+                    opts.source_map_relative_paths,
+                );
+                fs::write(app_out_dir.join("index.js.map"), processed)?;
+                format!("{unmin}\n//# sourceMappingURL=index.js.map\n")
             } else {
                 unmin
             };
@@ -1392,4 +1467,106 @@ pub fn deploy_project(opts: &DeployOptions) -> Result<CompileSummary, CompilerEr
     }
 
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxc::allocator::Allocator;
+    use oxc::codegen::{Codegen, CodegenOptions};
+    use oxc::parser::Parser;
+    use oxc::span::SourceType;
+
+    #[test]
+    fn compose_build_source_map_resolves_to_original_class_files() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx_rs_sm_test_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let cls_a_src = "// header comment\nfunction alpha(x) {\n  return x + 1;\n}\n";
+        let cls_b_src = "// header 1\n// header 2\nfunction beta(y) {\n  return alpha(y) * 2;\n}\n";
+
+        let emit_with_map = |src: &str, name: &str| -> (String, String) {
+            let alloc = Allocator::default();
+            let parsed = Parser::new(&alloc, src, SourceType::cjs()).parse();
+            let built = Codegen::new()
+                .with_options(CodegenOptions {
+                    source_map_path: Some(PathBuf::from(name)),
+                    ..CodegenOptions::default()
+                })
+                .with_source_text(src)
+                .build(&parsed.program);
+            (built.code, built.map.unwrap().to_json_string())
+        };
+
+        let (code_a, map_a) = emit_with_map(cls_a_src, "source/class/demo/Alpha.js");
+        let (code_b, map_b) = emit_with_map(cls_b_src, "source/class/demo/Beta.js");
+        let map_a_path = dir.join("Alpha.js.map");
+        let map_b_path = dir.join("Beta.js.map");
+        fs::write(&map_a_path, &map_a).unwrap();
+        fs::write(&map_b_path, &map_b).unwrap();
+
+        let mut boot_part = String::new();
+        let mut boot_line: u32 = 0;
+        let mut class_maps: Vec<(PathBuf, u32)> = Vec::new();
+        let push_chunk = |buf: &mut String, line: &mut u32, text: &str| {
+            buf.push_str(text);
+            buf.push('\n');
+            *line += text.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+        };
+        push_chunk(&mut boot_part, &mut boot_line, "/* polyfill */\nvar __p = 1;");
+        class_maps.push((map_a_path, boot_line));
+        push_chunk(&mut boot_part, &mut boot_line, &code_a);
+        class_maps.push((map_b_path, boot_line));
+        push_chunk(&mut boot_part, &mut boot_line, &code_b);
+
+        let tmpl = "/* loader line 0 */\n/* loader line 1 */\n%{BootPart}\n/* end */\n";
+        let (unmin, boot_offset) =
+            render_loader_with_boot_offset(tmpl, &IndexMap::new(), "", Some(&boot_part));
+        assert_eq!(boot_offset, 2);
+
+        let mres = minify_js(
+            &unmin,
+            "index.js",
+            &MinifyOptions {
+                mangle: true,
+                source_map: true,
+            },
+        )
+        .expect("minify");
+
+        let composed_json =
+            compose_build_source_map(mres.map.as_deref(), &class_maps, boot_offset)
+                .expect("composed map");
+        let composed = SourceMap::from_json_string(&composed_json).expect("valid composed json");
+        let sources: Vec<&str> = composed.get_sources().collect();
+        assert!(
+            sources.contains(&"source/class/demo/Alpha.js"),
+            "missing Alpha.js in {sources:?}"
+        );
+        assert!(
+            sources.contains(&"source/class/demo/Beta.js"),
+            "missing Beta.js in {sources:?}"
+        );
+        assert!(!sources.contains(&"index.js"), "should not contain index.js: {sources:?}");
+
+        let table = composed.generate_lookup_table();
+        let beta_col = mres.code.find("beta").expect("beta in minified code") as u32;
+        let tok = composed
+            .lookup_source_view_token(&table, 0, beta_col)
+            .expect("lookup beta token");
+        assert_eq!(tok.get_source(), Some("source/class/demo/Beta.js"));
+        assert_eq!(tok.get_src_line(), 2); // 0-based line 2 == line 3 in cls_b_src
+
+        // Also test unminified composition (min_map_json = None) and missing map tolerance.
+        class_maps.push((dir.join("Missing.js.map"), boot_line));
+        let unmin_json = compose_build_source_map(None, &class_maps, boot_offset).unwrap();
+        let unmin_map = SourceMap::from_json_string(&unmin_json).unwrap();
+        assert_eq!(unmin_map.get_sources().count(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

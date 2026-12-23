@@ -59,8 +59,8 @@ qx-rs compile --target source --watch
 # Production minified build
 qx-rs compile --target build --clean
 
-# Production build + deploy with source maps (replaces `qx deploy --source-maps --clean --out compiled/dist`)
-qx-rs deploy --source-maps --clean --out compiled/dist
+# Production build + deploy with source maps and embedded sources (for DevTools)
+qx-rs deploy --source-maps --save-source-in-map --clean --out compiled/dist
 
 # Continuous watch-compile + local HTTP dev server (default port 8080 or compile.json serve.listenPort)
 qx-rs serve --listen-port 8080
@@ -148,6 +148,8 @@ Also exposes `/serve.api/apps.json` with compiled target and application metadat
 Supports `--out` (`-o`), `--source-maps` (`-m`), `--clean` (`-D`), `--erase` (`-e`), `--config-file` (`-c`), `--output-path-prefix`, `--locale` (`-l`), `--set-env`, `--app-name`, `--app-class`, `--app-theme`, `--app-group`, `--save-source-in-map`, `--source-map-relative-paths`, `--inline-external-scripts`, `--mangle-privates`, `--write-compile-info`, `--write-all-translations`, `--local-fonts`, `--verbose` (`-v`), and `--quiet` (`-q`).
 
 > Note: `compile` uses `-u` for `--save-unminified` (no short flag on `--update-po-files`) and `-m` for `--minify`. `deploy` uses `-m` for `--source-maps` (matching `qx deploy`).
+>
+> Note: When deploying with `--source-maps`, also pass `--save-source-in-map` so `sourcesContent` is embedded in `index.js.map`; otherwise DevTools will try to fetch original class paths over HTTP and return 404s when `source/` is not served.
 
 ---
 
