@@ -90,6 +90,15 @@ const UNSUPPORTED_NODE_BUILTINS: &[&str] = &[
     "node:url",
 ];
 
+/// Convert a filesystem path to a Rolldown-friendly string, stripping Windows
+/// verbatim `\\?\` prefixes emitted by `std::fs::canonicalize()` and using `/`
+/// separators so `require("...")` resolves identically on all platforms.
+fn normalize_bundle_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped.replace('\\', "/")
+}
+
 fn find_polyfill(project_dir: &Path, rel: &str) -> Option<PathBuf> {
     let candidates = [
         project_dir.join("node_modules").join(rel),
@@ -99,7 +108,8 @@ fn find_polyfill(project_dir: &Path, rel: &str) -> Option<PathBuf> {
     ];
     for c in candidates {
         if c.is_file() {
-            return Some(fs::canonicalize(&c).unwrap_or(c));
+            let abs = fs::canonicalize(&c).unwrap_or(c);
+            return Some(PathBuf::from(normalize_bundle_path(&abs)));
         }
     }
     None
@@ -121,7 +131,7 @@ fn resolve_module_spec(
     aliases: &IndexMap<String, PathBuf>,
 ) -> Option<String> {
     if let Some(p) = aliases.get(spec) {
-        return Some(p.to_string_lossy().to_string());
+        return Some(normalize_bundle_path(p));
     }
     if UNSUPPORTED_NODE_BUILTINS.contains(&spec) || spec.starts_with("node:") {
         return None;
@@ -132,7 +142,7 @@ fn resolve_module_spec(
         let cand = project_dir.join(spec);
         if cand.is_file() {
             let abs = fs::canonicalize(&cand).unwrap_or(cand);
-            return Some(abs.to_string_lossy().to_string());
+            return Some(normalize_bundle_path(&abs));
         }
         return None;
     }
@@ -142,7 +152,7 @@ fn resolve_module_spec(
         let cand = project_dir.join("node_modules").join(spec);
         if cand.is_file() {
             let abs = fs::canonicalize(&cand).unwrap_or(cand);
-            return Some(abs.to_string_lossy().to_string());
+            return Some(normalize_bundle_path(&abs));
         }
         return None;
     }
@@ -222,7 +232,9 @@ impl Drop for TempFileGuard {
 
 pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError> {
     let start = Instant::now();
-    let project_dir = fs::canonicalize(&req.project_dir).unwrap_or_else(|_| req.project_dir.clone());
+    let project_dir_raw =
+        fs::canonicalize(&req.project_dir).unwrap_or_else(|_| req.project_dir.clone());
+    let project_dir = PathBuf::from(normalize_bundle_path(&project_dir_raw));
     let aliases = collect_builtin_aliases(&project_dir);
 
     let mut bundled_modules = Vec::new();
@@ -257,7 +269,7 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
             let abs = fs::canonicalize(&abs).unwrap_or(abs);
             let key_json =
                 serde_json::to_string(expose_name).unwrap_or_else(|_| "\"\"".to_string());
-            let target_json = serde_json::to_string(&abs.to_string_lossy().to_string())
+            let target_json = serde_json::to_string(&normalize_bundle_path(&abs))
                 .unwrap_or_else(|_| "\"\"".to_string());
             registry_lines.push(format!(
                 "  __qxModules[{key_json}] = function () {{ return require({target_json}); }};"
@@ -273,7 +285,7 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
         "  if (typeof g.global === \"undefined\") g.global = g;".to_string(),
     ];
     if let Some(proc_path) = aliases.get("process") {
-        let p = serde_json::to_string(&proc_path.to_string_lossy().to_string()).unwrap();
+        let p = serde_json::to_string(&normalize_bundle_path(proc_path)).unwrap();
         // Keep the browser process polyfill scoped to the bundle IIFE (matching Browserify)
         // so browser Qooxdoo classes like NodeConsole/Runtime/Promise do not mistake the
         // browser for Node.js.
@@ -286,7 +298,7 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
         );
     }
     if let Some(buf_path) = aliases.get("buffer") {
-        let p = serde_json::to_string(&buf_path.to_string_lossy().to_string()).unwrap();
+        let p = serde_json::to_string(&normalize_bundle_path(buf_path)).unwrap();
         globals_lines.push(format!(
             "  if (typeof g.Buffer === \"undefined\") g.Buffer = require({p}).Buffer;"
         ));
@@ -314,19 +326,11 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
 
     let mut resolve_aliases: Vec<(String, Vec<Option<String>>)> = aliases
         .iter()
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                vec![Some(v.to_string_lossy().to_string())],
-            )
-        })
+        .map(|(k, v)| (k.clone(), vec![Some(normalize_bundle_path(v))]))
         .collect();
     for &(name, _) in NODE_BUILTINS {
         if let Some(v) = aliases.get(name) {
-            resolve_aliases.push((
-                format!("node:{name}"),
-                vec![Some(v.to_string_lossy().to_string())],
-            ));
+            resolve_aliases.push((format!("node:{name}"), vec![Some(normalize_bundle_path(v))]));
         }
     }
 
@@ -334,9 +338,9 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
     options.cwd = Some(project_dir.clone());
     options.input = Some(vec![InputItem {
         name: Some("commonjs-browserify".to_string()),
-        import: entry_path.to_string_lossy().to_string(),
+        import: normalize_bundle_path(&entry_path),
     }]);
-    options.file = Some(req.output_path.to_string_lossy().to_string());
+    options.file = Some(normalize_bundle_path(&req.output_path));
     options.format = Some(OutputFormat::Iife);
     options.platform = Some(Platform::Browser);
     options.define = Some(
@@ -478,5 +482,16 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_windows_verbatim_paths() {
+        let p = Path::new(r"\\?\D:\a\eduAnat2\node_modules\process\browser.js");
+        assert_eq!(
+            normalize_bundle_path(p),
+            "D:/a/eduAnat2/node_modules/process/browser.js"
+        );
+        let unix = Path::new("/home/user/project/index.js");
+        assert_eq!(normalize_bundle_path(unix), "/home/user/project/index.js");
     }
 }
