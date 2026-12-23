@@ -118,6 +118,7 @@ Measured via `bench/bench.py` (clean builds, `--clean` on every target):
 | `--save-unminified` | `-u` | `false` | Save `index.js.unminified` (build target only) |
 | `--save-source-in-map` | — | `false` | Keep `sourcesContent` in source maps |
 | `--source-map-relative-paths` | — | `false` | Make source map `sources` paths relative to project dir |
+| `--js-target <target>` | — | none | Downlevel JS syntax via `oxc_transformer` + `rolldown` (e.g. `es2018`, `es2020`, `chrome80`, or browserslist query) |
 | `--inline-external-scripts` | — | `false` | Inline local `urisBefore` scripts (e.g. `jszip.js`) into `index.js` |
 | `--add-created-at` | — | `false` | Inject `qx.$$createdAt` metadata on objects |
 | `--verbose-created-at` | — | `false` | Include stack traces in `qx.$$createdAt` |
@@ -145,11 +146,13 @@ Also exposes `/serve.api/apps.json` with compiled target and application metadat
 
 ### `qx-rs deploy [project_dir] --out <dir>`
 
-Supports `--out` (`-o`), `--source-maps` (`-m`), `--clean` (`-D`), `--erase` (`-e`), `--config-file` (`-c`), `--output-path-prefix`, `--locale` (`-l`), `--set-env`, `--app-name`, `--app-class`, `--app-theme`, `--app-group`, `--save-source-in-map`, `--source-map-relative-paths`, `--inline-external-scripts`, `--mangle-privates`, `--write-compile-info`, `--write-all-translations`, `--local-fonts`, `--verbose` (`-v`), and `--quiet` (`-q`).
+Supports `--out` (`-o`), `--source-maps` (`-m`), `--clean` (`-D`), `--erase` (`-e`), `--config-file` (`-c`), `--output-path-prefix`, `--locale` (`-l`), `--set-env`, `--app-name`, `--app-class`, `--app-theme`, `--app-group`, `--save-source-in-map`, `--source-map-relative-paths`, `--js-target`, `--inline-external-scripts`, `--mangle-privates`, `--write-compile-info`, `--write-all-translations`, `--local-fonts`, `--verbose` (`-v`), and `--quiet` (`-q`).
 
 > Note: `compile` uses `-u` for `--save-unminified` (no short flag on `--update-po-files`) and `-m` for `--minify`. `deploy` uses `-m` for `--source-maps` (matching `qx deploy`).
 >
 > Note: When deploying with `--source-maps`, also pass `--save-source-in-map` so `sourcesContent` is embedded in `index.js.map`; otherwise DevTools will try to fetch original class paths over HTTP and return 404s when `source/` is not served.
+>
+> Note: `--js-target` uses `HelperLoaderMode::External` so ESM helper imports never leak into classic Qooxdoo scripts. Targets like `es2018`–`es2022` typically require no helpers, whereas older targets such as `es2015` may emit `babelHelpers.*` references that are not currently bundled into `polyfill.js`.
 
 ---
 
