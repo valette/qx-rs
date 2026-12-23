@@ -152,6 +152,9 @@ enum Commands {
         /// Emit source map paths relative to project directory
         #[arg(long)]
         source_map_relative_paths: bool,
+        /// Downlevel JS syntax to target (e.g. es2015, es2018, chrome80, or browserslist query)
+        #[arg(long)]
+        js_target: Option<String>,
         /// Inline local external scripts (urisBefore) into index.js
         #[arg(long)]
         inline_external_scripts: bool,
@@ -241,6 +244,9 @@ struct CompileArgs {
     /// Emit source map paths relative to project directory
     #[arg(long)]
     source_map_relative_paths: bool,
+    /// Downlevel JS syntax to target (e.g. es2015, es2018, chrome80, or browserslist query)
+    #[arg(long)]
+    js_target: Option<String>,
     /// Inline local external scripts (urisBefore) into index.js
     #[arg(long)]
     inline_external_scripts: bool,
@@ -305,6 +311,7 @@ impl CompileArgs {
             save_unminified: self.save_unminified,
             save_source_in_map: self.save_source_in_map,
             source_map_relative_paths: self.source_map_relative_paths,
+            js_target: self.js_target.clone(),
             inline_external_scripts: self.inline_external_scripts,
             add_created_at: self.add_created_at,
             verbose_created_at: self.verbose_created_at,
@@ -436,6 +443,7 @@ fn main() -> ExitCode {
             source_maps,
             save_source_in_map,
             source_map_relative_paths,
+            js_target,
             inline_external_scripts,
             mangle_privates,
             write_compile_info,
@@ -472,6 +480,7 @@ fn main() -> ExitCode {
                 source_maps,
                 save_source_in_map,
                 source_map_relative_paths,
+                js_target,
                 inline_external_scripts,
                 write_compile_info,
                 write_all_translations,
@@ -924,6 +933,7 @@ fn run_bundle(project_dir: &Path, db_path: &Path, out: &Path, prefix: Option<&st
         modules,
         local_modules: IndexMap::new(),
         output_path: out.to_path_buf(),
+        js_target: None,
     }) {
         Ok(res) => {
             println!(

@@ -1,6 +1,7 @@
 use indexmap::IndexMap;
 use rolldown::{
-    Bundler, BundlerOptions, InputItem, IsExternal, OutputFormat, Platform, ResolveOptions,
+    Bundler, BundlerOptions, BundlerTransformOptions, InputItem, IsExternal, OutputFormat,
+    Platform, ResolveOptions,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -22,6 +23,7 @@ pub struct BundleRequest {
     pub modules: Vec<String>,
     pub local_modules: IndexMap<String, String>,
     pub output_path: PathBuf,
+    pub js_target: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -343,6 +345,15 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
     options.file = Some(normalize_bundle_path(&req.output_path));
     options.format = Some(OutputFormat::Iife);
     options.platform = Some(Platform::Browser);
+    if let Some(ref target) = req.js_target {
+        let trimmed = target.trim();
+        if !trimmed.is_empty() {
+            options.transform = Some(BundlerTransformOptions {
+                target: Some(itertools::Either::Left(trimmed.to_string())),
+                ..BundlerTransformOptions::default()
+            });
+        }
+    }
     options.define = Some(
         std::iter::once((
             "import.meta.url".to_string(),
@@ -426,6 +437,7 @@ mod tests {
             modules: vec![],
             local_modules: IndexMap::new(),
             output_path: out.clone(),
+            js_target: None,
         })
         .expect("bundle_commonjs");
 
@@ -468,6 +480,7 @@ mod tests {
             modules: vec![],
             local_modules: IndexMap::new(),
             output_path: out.clone(),
+            js_target: None,
         })
         .expect("bundle_commonjs");
 

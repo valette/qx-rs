@@ -63,6 +63,7 @@ pub struct BuildOptions {
     pub save_unminified: bool,
     pub save_source_in_map: bool,
     pub source_map_relative_paths: bool,
+    pub js_target: Option<String>,
     pub inline_external_scripts: bool,
     pub add_created_at: bool,
     pub verbose_created_at: bool,
@@ -98,6 +99,7 @@ impl Default for BuildOptions {
             save_unminified: false,
             save_source_in_map: false,
             source_map_relative_paths: false,
+            js_target: None,
             inline_external_scripts: false,
             add_created_at: false,
             verbose_created_at: false,
@@ -157,6 +159,7 @@ pub struct DeployOptions {
     pub source_maps: bool,
     pub save_source_in_map: bool,
     pub source_map_relative_paths: bool,
+    pub js_target: Option<String>,
     pub inline_external_scripts: bool,
     pub write_compile_info: bool,
     pub write_all_translations: bool,
@@ -185,6 +188,7 @@ impl Default for DeployOptions {
             source_maps: false,
             save_source_in_map: false,
             source_map_relative_paths: false,
+            js_target: None,
             inline_external_scripts: false,
             write_compile_info: false,
             write_all_translations: false,
@@ -679,6 +683,7 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
         "compilerVersion": env!("CARGO_PKG_VERSION"),
         "diagnosticsVersion": 2,
         "target": target_name,
+        "jsTarget": opts.js_target,
         "manglePrivates": opts.mangle_privates,
         "addCreatedAt": opts.add_created_at,
         "ignores": cfg.ignores,
@@ -779,6 +784,7 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
         ignores: all_ignores,
         add_created_at: opts.add_created_at || opts.verbose_created_at,
         emit_code: true,
+        js_target: opts.js_target.clone(),
     };
 
     // Gather seed classes across selected apps
@@ -994,6 +1000,7 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
                 modules: cjs_mods,
                 local_modules: app.local_modules.clone(),
                 output_path: cjs_out_path.clone(),
+                js_target: opts.js_target.clone(),
             })?;
             for skipped in &bres.skipped_modules {
                 total_diagnostics += 1;
@@ -1395,6 +1402,7 @@ pub fn deploy_project(opts: &DeployOptions) -> Result<CompileSummary, CompilerEr
         save_unminified: false,
         save_source_in_map: opts.save_source_in_map,
         source_map_relative_paths: opts.source_map_relative_paths,
+        js_target: opts.js_target.clone(),
         inline_external_scripts: opts.inline_external_scripts,
         add_created_at: false,
         verbose_created_at: false,

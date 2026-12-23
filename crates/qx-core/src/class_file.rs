@@ -12,7 +12,10 @@ use oxc::parser::Parser;
 use oxc::semantic::SemanticBuilder;
 use oxc::span::{GetSpan, SourceType, Span, SPAN};
 use oxc::str::{Ident, JSStr, Str};
-use oxc::transformer::{JsxOptions, JsxRuntime, TransformOptions, Transformer};
+use oxc::transformer::{
+    EnvOptions, HelperLoaderMode, HelperLoaderOptions, JsxOptions, JsxRuntime, TransformOptions,
+    Transformer,
+};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -30,6 +33,8 @@ pub enum ClassFileError {
     },
     #[error("failed to parse {path}: {message}")]
     Parse { path: PathBuf, message: String },
+    #[error("invalid js_target '{target}': {message}")]
+    InvalidTarget { target: String, message: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +52,7 @@ pub struct CompileOptions {
     pub ignores: Vec<String>,
     pub add_created_at: bool,
     pub emit_code: bool,
+    pub js_target: Option<String>,
 }
 
 impl Default for CompileOptions {
@@ -58,8 +64,20 @@ impl Default for CompileOptions {
             ignores: Vec::new(),
             add_created_at: false,
             emit_code: true,
+            js_target: None,
         }
     }
+}
+
+/// Parse an explicit engine/ES target (e.g. `"es2015"`, `"chrome80"`, `"es2018,safari12"`)
+/// or a browserslist query (e.g. `"> 0.25%, not dead"`) into `oxc::transformer::EnvOptions`.
+pub fn parse_env_options(target: &str) -> Result<EnvOptions, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Ok(EnvOptions::default());
+    }
+    EnvOptions::from_target(trimmed)
+        .or_else(|_| EnvOptions::from_browserslist_query(trimmed))
 }
 
 /// Default compile-time environment constants matching `ClassFile.ENVIRONMENT_CONSTANTS`.
@@ -2501,10 +2519,21 @@ pub fn compile_class(
     }
 
     let (code, source_map) = if opts.emit_code {
-        if analyser.uses_jsx {
+        let env_opts = if let Some(ref target) = opts.js_target {
+            Some(parse_env_options(target).map_err(|message| {
+                ClassFileError::InvalidTarget {
+                    target: target.clone(),
+                    message,
+                }
+            })?)
+        } else {
+            None
+        };
+
+        if analyser.uses_jsx || env_opts.is_some() {
             let scoping = SemanticBuilder::new().build(&program).semantic.into_scoping();
-            let tf_opts = TransformOptions {
-                jsx: JsxOptions {
+            let jsx = if analyser.uses_jsx {
+                JsxOptions {
                     jsx_plugin: true,
                     runtime: JsxRuntime::Classic,
                     pragma: Some("qx.html.Jsx.createElement".to_string()),
@@ -2512,6 +2541,16 @@ pub fn compile_class(
                     throw_if_namespace: false,
                     pure: false,
                     ..JsxOptions::default()
+                }
+            } else {
+                JsxOptions::disable()
+            };
+            let tf_opts = TransformOptions {
+                env: env_opts.unwrap_or_default(),
+                jsx,
+                helper_loader: HelperLoaderOptions {
+                    mode: HelperLoaderMode::External,
+                    ..HelperLoaderOptions::default()
                 },
                 ..TransformOptions::default()
             };
@@ -2712,5 +2751,76 @@ mod tests {
 
         assert_eq!(unresolved, vec!["demo.missing.Widget"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downlevels_js_syntax_when_js_target_is_set() {
+        let symbols = LibrarySymbolTable::from_library_dirs(&[]).unwrap();
+        let src = r#"
+            qx.Class.define("demo.Modern", {
+                members: {
+                    run: function(obj) {
+                        var fn = x => x ?? 42;
+                        return fn(obj?.value);
+                    }
+                }
+            });
+        "#;
+
+        // Without js_target, modern syntax is preserved.
+        let default_res = compile_class(
+            src,
+            Path::new("source/class/demo/Modern.js"),
+            "demo.Modern",
+            "demo",
+            &symbols,
+            &CompileOptions::default(),
+            None,
+        )
+        .expect("default compile");
+        let default_code = default_res.code.unwrap();
+        assert!(default_code.contains("??"), "expected ?? in default output: {default_code}");
+        assert!(default_code.contains("?."), "expected ?. in default output: {default_code}");
+        assert!(default_code.contains("=>"), "expected => in default output: {default_code}");
+
+        // With js_target = es2015, syntax is lowered with no ESM helper imports.
+        let opts = CompileOptions {
+            js_target: Some("es2015".to_string()),
+            ..CompileOptions::default()
+        };
+        let lowered_res = compile_class(
+            src,
+            Path::new("source/class/demo/Modern.js"),
+            "demo.Modern",
+            "demo",
+            &symbols,
+            &opts,
+            None,
+        )
+        .expect("es2015 compile");
+        let lowered_code = lowered_res.code.unwrap();
+        assert!(!lowered_code.contains("??"), "?? not lowered: {lowered_code}");
+        assert!(!lowered_code.contains("?."), "?. not lowered: {lowered_code}");
+        assert!(
+            !lowered_code.contains("import "),
+            "ESM helper import leaked into classic script: {lowered_code}"
+        );
+        assert!(lowered_res.source_map.is_some());
+
+        // Invalid target returns an explicit error.
+        let bad_opts = CompileOptions {
+            js_target: Some("not-a-valid-target".to_string()),
+            ..CompileOptions::default()
+        };
+        let err = compile_class(
+            src,
+            Path::new("source/class/demo/Modern.js"),
+            "demo.Modern",
+            "demo",
+            &symbols,
+            &bad_opts,
+            None,
+        );
+        assert!(matches!(err, Err(ClassFileError::InvalidTarget { .. })));
     }
 }

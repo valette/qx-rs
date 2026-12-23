@@ -1930,6 +1930,7 @@ version = "0.1.10"
 dependencies = [
  "imagesize",
  "indexmap",
+ "itertools",
  "json5",
  "oxc",
  "oxc_sourcemap",
