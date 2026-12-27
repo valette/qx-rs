@@ -512,7 +512,7 @@ fn dispatch_request<W: Write>(
 
     let target_file = if candidate.is_dir() {
         if !ends_with_slash && decoded_path != "/" {
-            let loc = format!("{raw_path}/");
+            let loc = format!("{decoded_path}/");
             return write_response(
                 writer,
                 301,
@@ -833,6 +833,10 @@ mod tests {
         let redir = http_raw(handle.addr, "GET", "/app");
         assert!(redir.starts_with("HTTP/1.1 301 Moved Permanently\r\n"));
         assert!(redir.contains("Location: /app/\r\n"));
+
+        let dbl_slash = http_raw(handle.addr, "GET", "//app");
+        assert!(dbl_slash.starts_with("HTTP/1.1 301 Moved Permanently\r\n"));
+        assert!(dbl_slash.contains("Location: /app/\r\n"));
 
         let apps = http_raw(handle.addr, "GET", "/serve.api/apps.json");
         assert!(apps.starts_with("HTTP/1.1 200 OK\r\n"));
