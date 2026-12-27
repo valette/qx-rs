@@ -274,7 +274,7 @@ pub fn calc_dependencies(
     }
     let required_libraries: Vec<String> = required_libs_set.into_iter().collect();
 
-    // Theme aliases
+    // Theme aliases (child aliases override parent aliases)
     let mut aliases: IndexMap<String, String> = IndexMap::new();
     fn collect_aliases(
         cls: &str,
@@ -286,13 +286,13 @@ pub fn calc_dependencies(
             return;
         }
         if let Some(info) = class_info.get(cls) {
+            if let Some(ext) = &info.extends {
+                collect_aliases(ext, class_info, aliases, seen);
+            }
             if let Some(a) = &info.aliases {
                 for (k, v) in a {
                     aliases.insert(k.clone(), v.clone());
                 }
-            }
-            if let Some(ext) = &info.extends {
-                collect_aliases(ext, class_info, aliases, seen);
             }
         }
     }
@@ -347,12 +347,14 @@ pub fn calc_dependencies(
     for mut asset in raw_assets {
         let mut pending = vec![std::mem::take(&mut asset)];
         while let Some(cur) = pending.pop() {
-            if let (Some(start), Some(rel_end)) = (cur.find("${"), cur.find('}'))
-                && rel_end > start + 2
+            if let Some(start) = cur.find("${")
+                && let Some(offset) = cur[start + 2..].find('}')
+                && offset > 0
             {
-                let key = &cur[start + 2..rel_end];
+                let end = start + 2 + offset;
+                let key = &cur[start + 2..end];
                 let left = &cur[..start];
-                let right = &cur[rel_end + 1..];
+                let right = &cur[end + 1..];
                 if let Some(val) = environment.get(key) {
                     match val {
                         Value::Array(arr) => {
@@ -395,5 +397,79 @@ pub fn calc_dependencies(
         asset_uris,
         fonts: fonts_set.into_iter().collect(),
         externals: externals_set.into_iter().collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn child_theme_aliases_override_parent_and_env_placeholder_handles_prior_brace() {
+        let symbols = LibrarySymbolTable::from_library_dirs(&[]).unwrap();
+        let mut class_info = IndexMap::new();
+        class_info.insert(
+            "demo.App".to_string(),
+            DbClassInfo {
+                assets: Some(vec![
+                    "icon/16/ok.png".to_string(),
+                    "dir}brace/${qx.icontheme}/*".to_string(),
+                ]),
+                ..Default::default()
+            },
+        );
+        let mut theme_meta = IndexMap::new();
+        theme_meta.insert("appearance".to_string(), "demo.theme.Child".to_string());
+        class_info.insert(
+            "demo.theme.Theme".to_string(),
+            DbClassInfo {
+                theme_meta: Some(theme_meta),
+                ..Default::default()
+            },
+        );
+        let mut parent_aliases = IndexMap::new();
+        parent_aliases.insert("icon".to_string(), "qx/icon/Parent".to_string());
+        parent_aliases.insert("base".to_string(), "qx/base".to_string());
+        class_info.insert(
+            "demo.theme.Parent".to_string(),
+            DbClassInfo {
+                aliases: Some(parent_aliases),
+                ..Default::default()
+            },
+        );
+        let mut child_aliases = IndexMap::new();
+        child_aliases.insert("icon".to_string(), "demo/icon/Child".to_string());
+        class_info.insert(
+            "demo.theme.Child".to_string(),
+            DbClassInfo {
+                extends: Some("demo.theme.Parent".to_string()),
+                aliases: Some(child_aliases),
+                ..Default::default()
+            },
+        );
+
+        let mut env = IndexMap::new();
+        env.insert("qx.icontheme".to_string(), json!("Tango"));
+
+        let res = calc_dependencies(
+            "demo.App",
+            Some("demo.theme.Theme"),
+            &[],
+            &[],
+            &env,
+            &symbols,
+            &class_info,
+        );
+        assert!(
+            res.asset_uris.contains(&"demo/icon/Child/16/ok.png".to_string()),
+            "child alias must override parent alias: {:?}",
+            res.asset_uris
+        );
+        assert!(
+            res.asset_uris.contains(&"dir}brace/Tango/*".to_string()),
+            "placeholder after prior '}}' should expand: {:?}",
+            res.asset_uris
+        );
     }
 }
