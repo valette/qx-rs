@@ -14,7 +14,7 @@ use qx_core::config::{
     discover_project_libraries, discover_project_libraries_for_config, CompileJson,
 };
 use qx_core::db::{Database, DbClassInfo};
-use qx_core::library::{LibrarySymbolTable, SymbolType};
+use qx_core::library::{Library, LibrarySymbolTable, SymbolType};
 use qx_core::meta::build_meta_database;
 use qx_core::minify::{minify_js, MinifyOptions};
 use serde_json::Value;
@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 #[command(
     name = "qx-rs",
     version,
-    about = "Fast Rust compiler for Qooxdoo 7.9.4 projects (compile, deploy, serve, meta)"
+    about = "Fast Rust compiler for Qooxdoo 7 & 8 projects (compile, deploy, serve, meta)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -185,6 +185,9 @@ enum Commands {
         /// Path to the Qooxdoo project directory
         #[arg(default_value = ".")]
         project_dir: PathBuf,
+        /// Config file path (default: <project_dir>/compile.json)
+        #[arg(short = 'c', long)]
+        config_file: Option<PathBuf>,
     },
 }
 
@@ -492,7 +495,10 @@ fn main() -> ExitCode {
                 quiet,
             })
         }
-        Commands::Meta { project_dir } => run_meta(&project_dir),
+        Commands::Meta {
+            project_dir,
+            config_file,
+        } => run_meta(&project_dir, config_file.as_deref()),
     }
 }
 
@@ -677,7 +683,7 @@ fn run_analyze(project_dir: &Path, verify_db: Option<&Path>, emit_dir: Option<&P
                     }
                     let _ = fs::write(&out_path, code);
                     if let Some(map) = tr.source_map {
-                        let _ = fs::write(out_path.with_extension("js.map"), map);
+                        let _ = fs::write(format!("{}.map", out_path.display()), map);
                     }
                 }
                 collected.insert(tr.class_name, tr.db_class_info);
@@ -893,7 +899,7 @@ fn run_minify(input: &Path, output: &Path, mangle: bool) -> ExitCode {
         return ExitCode::FAILURE;
     }
     if let Some(map) = &res.map {
-        let _ = fs::write(output.with_extension("js.map"), map);
+        let _ = fs::write(format!("{}.map", output.display()), map);
     }
 
     println!(
@@ -993,8 +999,9 @@ fn run_compile(opts: &BuildOptions) -> ExitCode {
     }
 }
 
-fn is_ignored_watch_path(path: &Path) -> bool {
-    for comp in path.components() {
+fn is_ignored_watch_path(path: &Path, project_dir: &Path) -> bool {
+    let check_path = path.strip_prefix(project_dir).unwrap_or(path);
+    for comp in check_path.components() {
         let s = comp.as_os_str().to_string_lossy();
         if s.starts_with('.') || s == "compiled" || s == "node_modules" {
             return true;
@@ -1138,14 +1145,18 @@ fn run_watch_loop(
         watched_count += 1;
     }
 
-    let watched_lib_dirs = if cfg_path.is_file() {
-        CompileJson::load_from_file(&cfg_path)
-            .and_then(|cfg| discover_project_libraries_for_config(&project_dir, &cfg.libraries))
+    let loaded_cfg = cfg_path
+        .is_file()
+        .then(|| CompileJson::load_from_file(&cfg_path).ok())
+        .flatten();
+    let watched_lib_dirs = if let Some(ref cfg) = loaded_cfg {
+        discover_project_libraries_for_config(&project_dir, &cfg.libraries)
             .map(|d| d.dirs)
             .or_else(|_| discover_project_libraries(&project_dir))
     } else {
         discover_project_libraries(&project_dir)
     };
+    let mut watched_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     if let Ok(lib_dirs) = watched_lib_dirs {
         for lib_dir in lib_dirs {
             let manifest = lib_dir.join("Manifest.json");
@@ -1154,14 +1165,39 @@ fn run_watch_loop(
             {
                 watched_count += 1;
             }
-            for sub in [
-                "source/class",
-                "source/resource",
-                "source/translation",
-                "source/boot",
-            ] {
+            let sub_paths: Vec<String> = match Library::load_manifest(&lib_dir) {
+                Ok(lib) => vec![
+                    lib.source_path,
+                    lib.resource_path,
+                    lib.translation_path,
+                    "source/boot".to_string(),
+                ],
+                Err(_) => vec![
+                    "source/class".to_string(),
+                    "source/resource".to_string(),
+                    "source/translation".to_string(),
+                    "source/boot".to_string(),
+                ],
+            };
+            for sub in sub_paths {
                 let p = lib_dir.join(sub);
-                if p.is_dir() && watcher.watch(&p, RecursiveMode::Recursive).is_ok() {
+                if p.is_dir()
+                    && watched_dirs.insert(p.clone())
+                    && watcher.watch(&p, RecursiveMode::Recursive).is_ok()
+                {
+                    watched_count += 1;
+                }
+            }
+        }
+    }
+    if let Some(ref cfg) = loaded_cfg {
+        for app in &cfg.applications {
+            if let Some(ref bp) = app.boot_path {
+                let p = project_dir.join(bp);
+                if p.is_dir()
+                    && watched_dirs.insert(p.clone())
+                    && watcher.watch(&p, RecursiveMode::Recursive).is_ok()
+                {
                     watched_count += 1;
                 }
             }
@@ -1177,7 +1213,7 @@ fn run_watch_loop(
         let mut changed: Vec<PathBuf> = Vec::new();
         if let Ok(ev) = res {
             for p in ev.paths {
-                if !is_ignored_watch_path(&p) {
+                if !is_ignored_watch_path(&p, &project_dir) {
                     changed.push(p);
                 }
             }
@@ -1195,7 +1231,7 @@ fn run_watch_loop(
             match rx.recv_timeout(remaining) {
                 Ok(Ok(ev)) => {
                     for p in ev.paths {
-                        if !is_ignored_watch_path(&p) && !changed.contains(&p) {
+                        if !is_ignored_watch_path(&p, &project_dir) && !changed.contains(&p) {
                             changed.push(p);
                         }
                     }
@@ -1242,12 +1278,29 @@ fn run_deploy(opts: &DeployOptions) -> ExitCode {
     }
 }
 
-fn run_meta(project_dir: &Path) -> ExitCode {
-    let lib_dirs = match discover_project_libraries(project_dir) {
-        Ok(dirs) => dirs,
-        Err(err) => {
-            eprintln!("error discovering libraries: {err}");
-            return ExitCode::FAILURE;
+fn run_meta(project_dir: &Path, config_file: Option<&Path>) -> ExitCode {
+    let lib_dirs = if let Some(cfg_path) = config_file {
+        let p = if cfg_path.is_absolute() {
+            cfg_path.to_path_buf()
+        } else {
+            project_dir.join(cfg_path)
+        };
+        match CompileJson::load_from_file(&p)
+            .and_then(|cfg| discover_project_libraries_for_config(project_dir, &cfg.libraries))
+        {
+            Ok(d) => d.dirs,
+            Err(err) => {
+                eprintln!("error discovering libraries: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        match discover_project_libraries(project_dir) {
+            Ok(dirs) => dirs,
+            Err(err) => {
+                eprintln!("error discovering libraries: {err}");
+                return ExitCode::FAILURE;
+            }
         }
     };
     let symbols = match LibrarySymbolTable::from_library_dirs(&lib_dirs) {
@@ -1308,5 +1361,26 @@ mod tests {
         assert!(is_relevant_watch_event(&EventKind::Modify(ModifyKind::Data(DataChange::Content))));
         assert!(is_relevant_watch_event(&EventKind::Modify(ModifyKind::Name(RenameMode::Any))));
         assert!(is_relevant_watch_event(&EventKind::Access(AccessKind::Close(AccessMode::Write))));
+    }
+
+    #[test]
+    fn watch_ignore_allows_projects_under_hidden_parent_directories() {
+        let proj = Path::new("/home/user/.worktrees/myapp");
+        assert!(!is_ignored_watch_path(
+            Path::new("/home/user/.worktrees/myapp/source/class/app/App.js"),
+            proj
+        ));
+        assert!(is_ignored_watch_path(
+            Path::new("/home/user/.worktrees/myapp/.git/index"),
+            proj
+        ));
+        assert!(is_ignored_watch_path(
+            Path::new("/home/user/.worktrees/myapp/compiled/source/app/index.js"),
+            proj
+        ));
+        assert!(is_ignored_watch_path(
+            Path::new("/home/user/.worktrees/myapp/source/class/app/App.js.swp"),
+            proj
+        ));
     }
 }
