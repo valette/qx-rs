@@ -161,6 +161,7 @@ pub struct DeployOptions {
     pub source_map_relative_paths: bool,
     pub js_target: Option<String>,
     pub inline_external_scripts: bool,
+    pub write_library_info: bool,
     pub write_compile_info: bool,
     pub write_all_translations: bool,
     pub local_fonts: bool,
@@ -190,6 +191,7 @@ impl Default for DeployOptions {
             source_map_relative_paths: false,
             js_target: None,
             inline_external_scripts: false,
+            write_library_info: true,
             write_compile_info: false,
             write_all_translations: false,
             local_fonts: true,
@@ -277,6 +279,18 @@ fn load_loader_template(symbols: &LibrarySymbolTable) -> Result<String, Compiler
         )
     })?;
     Ok(fs::read_to_string(tmpl_path)?)
+}
+
+fn strip_trailing_sourcemap_comment(code: &str) -> &str {
+    let trimmed = code.trim_end();
+    if let Some(last_nl) = trimmed.rfind('\n') {
+        if trimmed[last_nl + 1..].trim_start().starts_with("//# sourceMappingURL=") {
+            return &trimmed[..last_nl];
+        }
+    } else if trimmed.trim_start().starts_with("//# sourceMappingURL=") {
+        return "";
+    }
+    code
 }
 
 fn system_time_to_iso_secs(t: SystemTime) -> String {
@@ -1119,7 +1133,7 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
         map.insert("CssBefore", json!(css_before));
         map.insert("Boot", json!("boot"));
         map.insert("ClosureParts", json!({}));
-        map.insert("BootIsInline", json!(false));
+        map.insert("BootIsInline", json!(is_build));
         map.insert("NoCacheParam", json!(false));
 
         let index_js_path = app_out_dir.join("index.js");
@@ -1153,7 +1167,8 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
                     if map_p.is_file() {
                         class_maps.push((map_p, boot_line));
                     }
-                    push_chunk(&mut boot_part, &mut boot_line, &s);
+                    let stripped = strip_trailing_sourcemap_comment(&s);
+                    push_chunk(&mut boot_part, &mut boot_line, stripped);
                 }
             }
 
@@ -1385,21 +1400,12 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
 }
 
 pub fn deploy_project(opts: &DeployOptions) -> Result<CompileSummary, CompilerError> {
-    let build_out = if let Some(prefix) = &opts.output_path_prefix {
-        if prefix.is_absolute() {
-            prefix.join("compiled/build")
-        } else {
-            opts.project_dir.join(prefix).join("compiled/build")
-        }
-    } else {
-        opts.project_dir.join("compiled/build")
-    };
     let summary = compile_project(&BuildOptions {
         project_dir: opts.project_dir.clone(),
         config_file: opts.config_file.clone(),
         target: Some("build".to_string()),
-        out_dir_override: Some(build_out.clone()),
-        output_path_prefix: None,
+        out_dir_override: None,
+        output_path_prefix: opts.output_path_prefix.clone(),
         locales_override: opts.locales_override.clone(),
         env_overrides: opts.env_overrides.clone(),
         app_names: opts.app_names.clone(),
@@ -1417,7 +1423,7 @@ pub fn deploy_project(opts: &DeployOptions) -> Result<CompileSummary, CompilerEr
         inline_external_scripts: opts.inline_external_scripts,
         add_created_at: false,
         verbose_created_at: false,
-        write_library_info: false,
+        write_library_info: opts.write_library_info,
         write_compile_info: opts.write_compile_info,
         write_all_translations: opts.write_all_translations,
         update_po_files: false,
@@ -1427,6 +1433,7 @@ pub fn deploy_project(opts: &DeployOptions) -> Result<CompileSummary, CompilerEr
         verbose: opts.verbose,
         quiet: opts.quiet,
     })?;
+    let build_out = &summary.output_dir;
 
     if opts.clean && opts.deploy_dir.exists() {
         let _ = fs::remove_dir_all(&opts.deploy_dir);
@@ -1474,8 +1481,8 @@ pub fn deploy_project(opts: &DeployOptions) -> Result<CompileSummary, CompilerEr
 
     for app in &summary.apps {
         copy_tree(
-            &build_out.join(&app.name),
-            &opts.deploy_dir.join(&app.name),
+            &build_out.join(&app.output_path),
+            &opts.deploy_dir.join(&app.output_path),
             !opts.source_maps,
         )?;
     }
@@ -1585,6 +1592,84 @@ mod tests {
         let unmin_json = compose_build_source_map(None, &class_maps, boot_offset).unwrap();
         let unmin_map = SourceMap::from_json_string(&unmin_json).unwrap();
         assert_eq!(unmin_map.get_sources().count(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_trailing_sourcemap_comment_preserves_line_positions() {
+        let input = "var a = 1;\nvar b = 2;\n\n//# sourceMappingURL=Foo.js.map?dt=123\n";
+        assert_eq!(strip_trailing_sourcemap_comment(input), "var a = 1;\nvar b = 2;\n");
+        let plain = "var a = 1;\n";
+        assert_eq!(strip_trailing_sourcemap_comment(plain), plain);
+    }
+
+    #[test]
+    fn deploy_uses_custom_build_and_app_output_paths_and_library_info() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx_rs_deploy_paths_{nanos}"));
+        let qx_dir = dir.join("node_modules/@qooxdoo/framework");
+        fs::create_dir_all(dir.join("source/class/demo")).unwrap();
+        fs::create_dir_all(qx_dir.join("source/class/qx/core")).unwrap();
+        fs::create_dir_all(qx_dir.join("source/resource/qx/tool/compiler/cli/templates/loader")).unwrap();
+
+        fs::write(
+            dir.join("Manifest.json"),
+            r#"{"info":{"name":"demo","version":"1.0.0"},"provides":{"namespace":"demo","class":"source/class"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            qx_dir.join("Manifest.json"),
+            r#"{"info":{"name":"qx","version":"8.0.0-beta.4"},"provides":{"namespace":"qx","class":"source/class","resource":"source/resource"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            qx_dir.join("source/resource/qx/tool/compiler/cli/templates/loader/loader-browser.tmpl.js"),
+            "var env = %{EnvSettings};\nvar inline = %{BootIsInline};\n%{BootPart}\n",
+        )
+        .unwrap();
+        fs::write(
+            qx_dir.join("source/class/qx/core/Object.js"),
+            "qx.Class.define('qx.core.Object', {});\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("source/class/demo/App.js"),
+            "qx.Class.define('demo.App', { extend: qx.core.Object });\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("compile.json"),
+            r#"{
+              "targets": [
+                { "type": "build", "outputPath": "custom-build-out" }
+              ],
+              "applications": [
+                { "class": "demo.App", "name": "myapp", "outputPath": "custom-app-dir", "default": true }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let deploy_dir = dir.join("dist-out");
+        let summary = deploy_project(&DeployOptions {
+            project_dir: dir.clone(),
+            deploy_dir: deploy_dir.clone(),
+            clean: true,
+            quiet: true,
+            ..DeployOptions::default()
+        })
+        .expect("deploy_project");
+
+        assert_eq!(summary.output_dir, fs::canonicalize(&dir).unwrap().join("custom-build-out"));
+        let deployed_js = deploy_dir.join("custom-app-dir/index.js");
+        assert!(deployed_js.is_file(), "expected deployed index.js at {}", deployed_js.display());
+        let js_text = fs::read_to_string(&deployed_js).unwrap();
+        assert!(js_text.contains("qx.libraryInfoMap"), "expected qx.libraryInfoMap in deployed build");
+        assert!(js_text.contains("inline=!0") || js_text.contains("inline = true"), "expected BootIsInline=true: {js_text}");
 
         let _ = fs::remove_dir_all(&dir);
     }

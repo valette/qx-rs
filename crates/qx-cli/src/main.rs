@@ -482,6 +482,7 @@ fn main() -> ExitCode {
                 source_map_relative_paths,
                 js_target,
                 inline_external_scripts,
+                write_library_info: true,
                 write_compile_info,
                 write_all_translations,
                 local_fonts,
