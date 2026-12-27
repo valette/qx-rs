@@ -319,6 +319,11 @@ impl Library {
 #[derive(Debug, Clone)]
 pub struct LibrarySymbolTable {
     libraries: Vec<Library>,
+    ns_index: HashMap<String, usize>,
+    class_index: HashMap<String, usize>,
+    symbol_index: HashMap<String, (SymbolType, usize)>,
+    exact_env_checks: HashMap<String, (String, usize)>,
+    prefix_env_checks: Vec<(String, String, usize)>,
 }
 
 impl LibrarySymbolTable {
@@ -332,7 +337,43 @@ impl LibrarySymbolTable {
             })
             .collect::<Result<Vec<_>, LibraryError>>()?;
 
-        Ok(Self { libraries })
+        let mut ns_index = HashMap::with_capacity(libraries.len());
+        let mut class_index = HashMap::new();
+        let mut symbol_index = HashMap::new();
+        let mut exact_env_checks = HashMap::new();
+        let mut prefix_env_checks = Vec::new();
+
+        for (idx, lib) in libraries.iter().enumerate() {
+            ns_index.entry(lib.namespace.clone()).or_insert(idx);
+            for cls in &lib.classes {
+                class_index.entry(cls.clone()).or_insert(idx);
+            }
+            for (sym, &sym_type) in &lib.known_symbols {
+                symbol_index.entry(sym.clone()).or_insert((sym_type, idx));
+            }
+            for check in lib.environment_checks.values() {
+                if check.starts_with {
+                    prefix_env_checks.push((
+                        check.match_string.clone(),
+                        check.class_name.clone(),
+                        idx,
+                    ));
+                } else {
+                    exact_env_checks
+                        .entry(check.match_string.clone())
+                        .or_insert_with(|| (check.class_name.clone(), idx));
+                }
+            }
+        }
+
+        Ok(Self {
+            libraries,
+            ns_index,
+            class_index,
+            symbol_index,
+            exact_env_checks,
+            prefix_env_checks,
+        })
     }
 
     pub fn libraries(&self) -> &[Library] {
@@ -340,19 +381,69 @@ impl LibrarySymbolTable {
     }
 
     pub fn find_library(&self, namespace: &str) -> Option<&Library> {
-        self.libraries.iter().find(|lib| lib.namespace == namespace)
+        self.ns_index.get(namespace).map(|&idx| &self.libraries[idx])
     }
 
     pub fn get_library_from_classname(&self, class_name: &str) -> Option<&Library> {
-        self.libraries.iter().find(|lib| lib.is_class(class_name))
+        self.class_index
+            .get(class_name)
+            .map(|&idx| &self.libraries[idx])
     }
 
     pub fn get_symbol_type(&self, name: &str) -> Option<SymbolLookup> {
-        for lib in &self.libraries {
-            if let Some(lookup) = lib.get_symbol_type(name) {
-                return Some(lookup);
+        if name.is_empty() {
+            return None;
+        }
+
+        if let Some(&(symbol_type, idx)) = self.symbol_index.get(name) {
+            return Some(SymbolLookup {
+                symbol_type,
+                name: name.to_string(),
+                class_name: if symbol_type == SymbolType::Class {
+                    Some(name.to_string())
+                } else {
+                    None
+                },
+                library_namespace: self.libraries[idx].namespace.clone(),
+            });
+        }
+
+        if let Some((class_name, idx)) = self.exact_env_checks.get(name) {
+            return Some(SymbolLookup {
+                symbol_type: SymbolType::Environment,
+                name: name.to_string(),
+                class_name: Some(class_name.clone()),
+                library_namespace: self.libraries[*idx].namespace.clone(),
+            });
+        }
+
+        for (prefix, class_name, idx) in &self.prefix_env_checks {
+            if name.starts_with(prefix) {
+                return Some(SymbolLookup {
+                    symbol_type: SymbolType::Environment,
+                    name: name.to_string(),
+                    class_name: Some(class_name.clone()),
+                    library_namespace: self.libraries[*idx].namespace.clone(),
+                });
             }
         }
+
+        let mut prefix = name;
+        while let Some(pos) = prefix.rfind('.') {
+            prefix = &prefix[..pos];
+            if let Some(&(symbol_type, idx)) = self.symbol_index.get(prefix) {
+                if symbol_type == SymbolType::Class {
+                    return Some(SymbolLookup {
+                        symbol_type: SymbolType::Member,
+                        name: name.to_string(),
+                        class_name: Some(prefix.to_string()),
+                        library_namespace: self.libraries[idx].namespace.clone(),
+                    });
+                }
+                return None;
+            }
+        }
+
         None
     }
 
