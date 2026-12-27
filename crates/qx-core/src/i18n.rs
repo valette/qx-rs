@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default)]
 pub struct PoEntry {
+    pub msgctxt: Option<String>,
     pub msgid: String,
     pub msgid_plural: Option<String>,
     pub msgstr: String,
@@ -18,11 +19,26 @@ pub struct PoEntry {
     pub references: Vec<String>,
 }
 
-/// Parses a GNU gettext `.po` file preserving all entries (including empty/untranslated ones).
-pub fn parse_po_entries(path: &Path) -> IndexMap<String, PoEntry> {
+fn po_entry_key(msgctxt: Option<&str>, msgid: &str) -> String {
+    match msgctxt {
+        Some(ctx) => format!("{ctx}\u{0004}{msgid}"),
+        None => msgid.to_string(),
+    }
+}
+
+struct ParsedPo {
+    entries: IndexMap<String, PoEntry>,
+    obsolete: Vec<String>,
+}
+
+fn parse_po_document(path: &Path) -> ParsedPo {
     let mut map = IndexMap::new();
+    let mut obsolete = Vec::new();
     let Ok(content) = fs::read_to_string(path) else {
-        return map;
+        return ParsedPo {
+            entries: map,
+            obsolete,
+        };
     };
 
     let mut cur = PoEntry::default();
@@ -32,7 +48,8 @@ pub fn parse_po_entries(path: &Path) -> IndexMap<String, PoEntry> {
     let flush = |cur: &mut PoEntry, has_msgid: &mut bool, map: &mut IndexMap<String, PoEntry>| {
         if *has_msgid {
             let entry = std::mem::take(cur);
-            map.insert(entry.msgid.clone(), entry);
+            let key = po_entry_key(entry.msgctxt.as_deref(), &entry.msgid);
+            map.insert(key, entry);
             *has_msgid = false;
         } else {
             *cur = PoEntry::default();
@@ -46,6 +63,12 @@ pub fn parse_po_entries(path: &Path) -> IndexMap<String, PoEntry> {
             field = None;
             continue;
         }
+        if line.starts_with("#~") {
+            flush(&mut cur, &mut has_msgid, &mut map);
+            field = None;
+            obsolete.push(line.to_string());
+            continue;
+        }
         if let Some(r) = line.strip_prefix("#:") {
             cur.references.push(r.trim().to_string());
             continue;
@@ -54,7 +77,13 @@ pub fn parse_po_entries(path: &Path) -> IndexMap<String, PoEntry> {
             cur.comments.push(line.to_string());
             continue;
         }
-        if let Some(rest) = line.strip_prefix("msgid_plural ") {
+        if let Some(rest) = line.strip_prefix("msgctxt ") {
+            if field.as_deref().is_some_and(|f| f.starts_with("msgstr")) {
+                flush(&mut cur, &mut has_msgid, &mut map);
+            }
+            cur.msgctxt = Some(unescape_po_str(rest));
+            field = Some("msgctxt".to_string());
+        } else if let Some(rest) = line.strip_prefix("msgid_plural ") {
             let val = unescape_po_str(rest);
             cur.msgid_plural = Some(val);
             field = Some("msgid_plural".to_string());
@@ -83,6 +112,9 @@ pub fn parse_po_entries(path: &Path) -> IndexMap<String, PoEntry> {
         } else if line.starts_with('"') && line.ends_with('"') {
             let val = unescape_po_str(line);
             match field.as_deref() {
+                Some("msgctxt") => {
+                    cur.msgctxt.get_or_insert_with(String::new).push_str(&val);
+                }
                 Some("msgid") => cur.msgid.push_str(&val),
                 Some("msgid_plural") => {
                     cur.msgid_plural.get_or_insert_with(String::new).push_str(&val);
@@ -106,7 +138,15 @@ pub fn parse_po_entries(path: &Path) -> IndexMap<String, PoEntry> {
         }
     }
     flush(&mut cur, &mut has_msgid, &mut map);
-    map
+    ParsedPo {
+        entries: map,
+        obsolete,
+    }
+}
+
+/// Parses a GNU gettext `.po` file preserving all entries (including empty/untranslated ones).
+pub fn parse_po_entries(path: &Path) -> IndexMap<String, PoEntry> {
+    parse_po_document(path).entries
 }
 
 /// Parses a GNU gettext `.po` file into `(msgid -> msgstr)` entries (non-empty only).
@@ -143,7 +183,11 @@ fn escape_po_str(s: &str) -> String {
     out
 }
 
-fn write_po_entries(path: &Path, entries: &IndexMap<String, PoEntry>) -> std::io::Result<()> {
+fn write_po_entries(
+    path: &Path,
+    entries: &IndexMap<String, PoEntry>,
+    obsolete: &[String],
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -161,6 +205,9 @@ fn write_po_entries(path: &Path, entries: &IndexMap<String, PoEntry>) -> std::io
             out.push_str(r);
             out.push('\n');
         }
+        if let Some(ctx) = &entry.msgctxt {
+            out.push_str(&format!("msgctxt \"{}\"\n", escape_po_str(ctx)));
+        }
         out.push_str(&format!("msgid \"{}\"\n", escape_po_str(&entry.msgid)));
         if let Some(pl) = &entry.msgid_plural {
             out.push_str(&format!("msgid_plural \"{}\"\n", escape_po_str(pl)));
@@ -173,6 +220,15 @@ fn write_po_entries(path: &Path, entries: &IndexMap<String, PoEntry>) -> std::io
             }
         } else {
             out.push_str(&format!("msgstr \"{}\"\n", escape_po_str(&entry.msgstr)));
+        }
+    }
+    if !obsolete.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        for line in obsolete {
+            out.push_str(line);
+            out.push('\n');
         }
     }
     fs::write(path, out)
@@ -258,7 +314,11 @@ pub fn load_required_translations(
                 if po_path.is_file() {
                     let parsed = parse_po_file(&po_path);
                     if let Some(hdr) = parsed.get("") {
-                        merged.insert(String::new(), hdr.clone());
+                        if lib_ns == app_lib_ns {
+                            merged.insert(String::new(), hdr.clone());
+                        } else {
+                            merged.entry(String::new()).or_insert_with(|| hdr.clone());
+                        }
                     }
                     per_lib.insert(lib_ns.clone(), parsed);
                 }
@@ -326,7 +386,10 @@ pub fn update_po_files(
             .root_dir
             .join(&app_lib.translation_path)
             .join(format!("{locale}.po"));
-        let mut app_entries = lib_maps.shift_remove(app_lib_ns).unwrap_or_default();
+        let app_doc = parse_po_document(&app_po_path);
+        let mut app_entries = app_doc.entries;
+        let app_obsolete = app_doc.obsolete;
+        lib_maps.shift_remove(app_lib_ns);
         let mut changed = false;
 
         if !app_entries.contains_key("") {
@@ -400,6 +463,7 @@ pub fn update_po_files(
                 app_entries.insert(
                     msgid.to_string(),
                     PoEntry {
+                        msgctxt: None,
                         msgid: msgid.to_string(),
                         msgid_plural,
                         msgstr: String::new(),
@@ -414,7 +478,7 @@ pub fn update_po_files(
         }
 
         if changed {
-            write_po_entries(&app_po_path, &app_entries)?;
+            write_po_entries(&app_po_path, &app_entries, &app_obsolete)?;
         }
     }
 
@@ -696,6 +760,60 @@ mod tests {
         assert_eq!(added3, 1);
         let parsed3 = parse_po_entries(&app_po);
         assert!(parsed3.contains_key("LibDone"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_msgctxt_obsolete_entries_and_app_po_header_precedence() {
+        let dir = make_temp_project("ctx");
+        let app_po = dir.join("source/translation/fr.po");
+        fs::write(
+            &app_po,
+            "msgid \"\"\nmsgstr \"Plural-Forms: nplurals=2; plural=(n > 1);\\n\"\n\nmsgctxt \"menu\"\nmsgid \"Open\"\nmsgstr \"Ouvrir\"\n\nmsgctxt \"state\"\nmsgid \"Open\"\nmsgstr \"Ouvert\"\n\n#~ msgid \"Legacy\"\n#~ msgstr \"Ancien\"\n",
+        )
+        .unwrap();
+        let lib_po = dir.join("lib/source/translation/fr.po");
+        fs::write(
+            &lib_po,
+            "msgid \"\"\nmsgstr \"Plural-Forms: nplurals=2; plural=(n != 1);\\n\"\n",
+        )
+        .unwrap();
+
+        let entries = parse_po_entries(&app_po);
+        assert_eq!(entries.get("menu\u{0004}Open").unwrap().msgstr, "Ouvrir");
+        assert_eq!(entries.get("state\u{0004}Open").unwrap().msgstr, "Ouvert");
+        assert!(
+            entries.values().all(|e| e.comments.iter().all(|c| !c.starts_with("#~"))),
+            "obsolete entries must not attach to active entry comments"
+        );
+
+        let symbols = LibrarySymbolTable::from_library_dirs(&[dir.clone(), dir.join("lib")]).unwrap();
+        let mut class_info = IndexMap::new();
+        class_info.insert(
+            "demo.App".to_string(),
+            DbClassInfo {
+                library_name: Some("demo".to_string()),
+                translations: Some(vec![json!({ "msgid": "Fresh", "lineNo": 3 })]),
+                ..Default::default()
+            },
+        );
+        let req_libs = vec!["demo".to_string(), "ext".to_string()];
+        let load_order = vec!["demo.App".to_string()];
+        let locales = vec!["fr".to_string()];
+
+        let req = load_required_translations(&symbols, &req_libs, "demo", &locales, &class_info, &load_order);
+        assert!(
+            req["fr"][""].contains("n > 1"),
+            "app PO header must take precedence over dependency library header: {}",
+            req["fr"][""]
+        );
+
+        update_po_files(&symbols, "demo", &req_libs, &locales, &class_info, &load_order, "ignore").unwrap();
+        let written = fs::read_to_string(&app_po).unwrap();
+        assert!(written.contains("msgctxt \"menu\""), "lost msgctxt: {written}");
+        assert!(written.contains("msgctxt \"state\""), "lost msgctxt: {written}");
+        assert!(written.contains("#~ msgid \"Legacy\""), "lost obsolete entry: {written}");
 
         let _ = fs::remove_dir_all(&dir);
     }
