@@ -59,6 +59,7 @@ pub struct Library {
     pub environment_checks: IndexMap<String, EnvironmentCheck>,
     pub add_script: Vec<String>,
     pub add_css: Vec<String>,
+    pub fonts: IndexMap<String, serde_json::Value>,
     pub classes: Vec<String>,
 }
 
@@ -142,6 +143,7 @@ impl Library {
             environment_checks,
             add_script,
             add_css,
+            fonts: manifest.provides.fonts.unwrap_or_default(),
             classes: Vec::new(),
         })
     }

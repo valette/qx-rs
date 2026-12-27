@@ -882,8 +882,12 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
             &db.class_info,
         );
 
-        let (font_bootstrap, font_assets) =
-            build_font_bootstrap(&symbols, &dep_res.required_libraries, &dep_res.fonts);
+        let (font_bootstrap, font_assets) = build_font_bootstrap(
+            &symbols,
+            &dep_res.required_libraries,
+            &dep_res.fonts,
+            opts.local_fonts,
+        );
         let mut all_asset_uris = dep_res.asset_uris.clone();
         all_asset_uris.extend(font_assets);
 

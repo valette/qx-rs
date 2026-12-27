@@ -1,5 +1,4 @@
 use crate::library::LibrarySymbolTable;
-use crate::manifest::Manifest;
 use indexmap::IndexMap;
 use rayon::prelude::*;
 use serde_json::{json, Value};
@@ -18,11 +17,52 @@ pub struct AssetEntry {
 }
 
 fn asset_matches_pattern(pattern: &str, rel_path: &str) -> bool {
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        rel_path.starts_with(prefix)
-    } else {
-        rel_path == pattern
+    if !pattern.contains('*') {
+        return rel_path == pattern;
     }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = rel_path;
+    if let Some(&first) = parts.first() {
+        if !first.is_empty() {
+            let Some(after) = rest.strip_prefix(first) else {
+                return false;
+            };
+            rest = after;
+        }
+    }
+    if parts.len() > 1 {
+        let last = parts[parts.len() - 1];
+        if !last.is_empty() {
+            let Some(before) = rest.strip_suffix(last) else {
+                return false;
+            };
+            rest = before;
+        }
+        for mid in &parts[1..parts.len() - 1] {
+            if mid.is_empty() {
+                continue;
+            }
+            let Some(pos) = rest.find(mid) else {
+                return false;
+            };
+            rest = &rest[pos + mid.len()..];
+        }
+    }
+    true
+}
+
+fn is_web_font_path(path: &str) -> bool {
+    let lower = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
+    lower.ends_with(".woff2")
+        || lower.ends_with(".woff")
+        || lower.ends_with(".ttf")
+        || lower.ends_with(".otf")
+        || lower.ends_with(".eot")
+        || lower.ends_with(".svg")
+}
+
+fn is_remote_url(path: &str) -> bool {
+    path.starts_with("http://") || path.starts_with("https://")
 }
 
 fn is_image_ext(ext: &str) -> bool {
@@ -145,6 +185,7 @@ pub fn build_font_bootstrap(
     symbols: &LibrarySymbolTable,
     required_libraries: &[String],
     requested_fonts: &[String],
+    local_fonts: bool,
 ) -> (String, Vec<String>) {
     let mut out = String::from("qx.$$fontBootstrap={};\n\n");
     let mut local_assets = Vec::new();
@@ -157,12 +198,8 @@ pub fn build_font_bootstrap(
         let Some(lib) = symbols.find_library(lib_ns) else {
             continue;
         };
-        if let Ok(manifest) = Manifest::load_from_dir(&lib.root_dir)
-            && let Some(fonts) = manifest.provides.fonts
-        {
-            for (k, v) in fonts {
-                all_fonts.insert(k, v);
-            }
+        for (k, v) in &lib.fonts {
+            all_fonts.insert(k.clone(), v.clone());
         }
     }
 
@@ -172,44 +209,59 @@ pub fn build_font_bootstrap(
             continue;
         };
         if let Some(css_arr) = font_val.get("css").and_then(|v| v.as_array()) {
-            for css_item in css_arr {
-                if let Some(s) = css_item.as_str()
-                    && !s.starts_with("http://")
-                    && !s.starts_with("https://")
-                    && seen_assets.insert(s.to_string())
-                {
+            let mut css_items: Vec<&str> = css_arr.iter().filter_map(|v| v.as_str()).collect();
+            let has_local = css_items.iter().any(|s| !is_remote_url(s));
+            let has_remote = css_items.iter().any(|s| is_remote_url(s));
+            if local_fonts && has_local {
+                css_items.retain(|s| !is_remote_url(s));
+            } else if !local_fonts && has_remote {
+                css_items.retain(|s| is_remote_url(s));
+            }
+            for s in css_items {
+                if !is_remote_url(s) && seen_assets.insert(s.to_string()) {
                     local_assets.push(s.to_string());
                 }
             }
         }
-        let family = font_val.get("family").cloned().unwrap_or_else(|| json!([font_name]));
+        let family = font_val
+            .get("family")
+            .cloned()
+            .unwrap_or_else(|| json!([font_name]));
         let font_faces = match font_val.get("fontFaces").and_then(|v| v.as_array()) {
             Some(arr) => {
                 let faces: Vec<Value> = arr
                     .iter()
                     .map(|face| {
-                        let paths: Vec<Value> = face
+                        let mut face_obj = face.as_object().cloned().unwrap_or_default();
+                        let raw_paths: Vec<String> = face_obj
                             .get("paths")
                             .and_then(|p| p.as_array())
                             .map(|ps| {
                                 ps.iter()
-                                    .filter(|p| {
-                                        p.as_str().is_some_and(|s| s.ends_with(".woff"))
-                                    })
-                                    .inspect(|p| {
-                                        if let Some(s) = p.as_str()
-                                            && !s.starts_with("http://")
-                                            && !s.starts_with("https://")
-                                            && seen_assets.insert(s.to_string())
-                                        {
-                                            local_assets.push(s.to_string());
-                                        }
-                                    })
-                                    .cloned()
+                                    .filter_map(|p| p.as_str())
+                                    .filter(|s| is_web_font_path(s))
+                                    .map(String::from)
                                     .collect()
                             })
                             .unwrap_or_default();
-                        json!({ "paths": paths })
+
+                        let has_local = raw_paths.iter().any(|s| !is_remote_url(s));
+                        let has_remote = raw_paths.iter().any(|s| is_remote_url(s));
+                        let filtered_paths: Vec<String> = if local_fonts && has_local {
+                            raw_paths.into_iter().filter(|s| !is_remote_url(s)).collect()
+                        } else if !local_fonts && has_remote {
+                            raw_paths.into_iter().filter(|s| is_remote_url(s)).collect()
+                        } else {
+                            raw_paths
+                        };
+
+                        for s in &filtered_paths {
+                            if !is_remote_url(s) && seen_assets.insert(s.clone()) {
+                                local_assets.push(s.clone());
+                            }
+                        }
+                        face_obj.insert("paths".to_string(), json!(filtered_paths));
+                        Value::Object(face_obj)
                     })
                     .collect();
                 Value::Array(faces)
@@ -220,11 +272,85 @@ pub fn build_font_bootstrap(
             "family": family,
             "fontFaces": font_faces
         });
+        let key_json = serde_json::to_string(font_name).unwrap_or_else(|_| "\"\"".to_string());
         out.push_str(&format!(
-            "qx.$$fontBootstrap['{font_name}']={};\n",
+            "qx.$$fontBootstrap[{key_json}]={};\n",
             serde_json::to_string_pretty(&entry).unwrap_or_else(|_| "{}".to_string())
         ));
     }
 
     (out, local_assets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn matches_mid_string_and_multi_wildcard_asset_patterns() {
+        assert!(asset_matches_pattern("qx/icon/Tango/*/apps/*", "qx/icon/Tango/16/apps/mail.png"));
+        assert!(asset_matches_pattern("qx/icon/Tango/*/apps/*.png", "qx/icon/Tango/32/apps/mail.png"));
+        assert!(!asset_matches_pattern("qx/icon/Tango/*/apps/*.png", "qx/icon/Tango/32/apps/mail.svg"));
+        assert!(asset_matches_pattern("*.css", "desk/css/xterm.css"));
+        assert!(asset_matches_pattern("exact/path.png", "exact/path.png"));
+        assert!(!asset_matches_pattern("exact/path.png", "exact/path.png.bak"));
+    }
+
+    #[test]
+    fn builds_font_bootstrap_with_woff2_metadata_and_local_fonts_preference() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx_rs_fonts_{nanos}"));
+        fs::create_dir_all(dir.join("source/class/demo")).unwrap();
+        fs::write(
+            dir.join("Manifest.json"),
+            r#"{
+              "info": { "name": "demo", "version": "1.0.0" },
+              "provides": {
+                "namespace": "demo",
+                "class": "source/class",
+                "fonts": {
+                  "Inter's": {
+                    "family": ["Inter"],
+                    "fontFaces": [{
+                      "fontWeight": 700,
+                      "fontStyle": "normal",
+                      "paths": [
+                        "demo/fonts/inter.woff2",
+                        "demo/fonts/inter.ttf",
+                        "https://cdn.example.com/inter.woff2"
+                      ]
+                    }]
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let symbols = LibrarySymbolTable::from_library_dirs(&[dir.clone()]).unwrap();
+        let libs = vec!["demo".to_string()];
+        let req = vec!["Inter's".to_string()];
+
+        let (local_code, local_assets) = build_font_bootstrap(&symbols, &libs, &req, true);
+        assert!(local_code.contains(r#"qx.$$fontBootstrap["Inter's"]="#), "got: {local_code}");
+        assert!(local_code.contains("\"fontWeight\": 700"), "got: {local_code}");
+        assert!(local_code.contains("demo/fonts/inter.woff2"), "got: {local_code}");
+        assert!(local_code.contains("demo/fonts/inter.ttf"), "got: {local_code}");
+        assert!(!local_code.contains("https://cdn.example.com"), "got: {local_code}");
+        assert_eq!(
+            local_assets,
+            vec!["demo/fonts/inter.woff2".to_string(), "demo/fonts/inter.ttf".to_string()]
+        );
+
+        let (cdn_code, cdn_assets) = build_font_bootstrap(&symbols, &libs, &req, false);
+        assert!(cdn_code.contains("https://cdn.example.com/inter.woff2"), "got: {cdn_code}");
+        assert!(!cdn_code.contains("demo/fonts/inter.woff2"), "got: {cdn_code}");
+        assert!(cdn_assets.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
