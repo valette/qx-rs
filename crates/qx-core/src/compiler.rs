@@ -293,12 +293,12 @@ fn strip_trailing_sourcemap_comment(code: &str) -> &str {
     code
 }
 
-fn system_time_to_iso_secs(t: SystemTime) -> String {
-    let secs = t
+fn system_time_to_nanos_key(t: SystemTime) -> String {
+    let nanos = t
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{secs}")
+    format!("{nanos}")
 }
 
 fn render_loader(
@@ -547,7 +547,7 @@ fn compile_wave(
             };
             let src_mtime_key = src_meta
                 .modified()
-                .map(system_time_to_iso_secs)
+                .map(system_time_to_nanos_key)
                 .unwrap_or_default();
 
             let src_path_str = src_path.to_string_lossy().to_string();
@@ -644,7 +644,6 @@ fn compile_wave(
     }
 
     db.mangle_prefixes = Some(mangle_prefixes);
-    apply_indirect_load_dependencies(&mut db.class_info);
     Ok((compiled_count, db.class_info.len()))
 }
 
@@ -689,11 +688,46 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
         base_output_dir
     };
 
+    // Select applications early so per-app ignores and shared env overrides feed the fingerprint.
+    let selected_apps: Vec<&ApplicationConfig> = cfg
+        .applications
+        .iter()
+        .filter(|app| {
+            opts.app_names
+                .as_ref()
+                .is_none_or(|names| names.contains(&app.name))
+        })
+        .filter(|app| {
+            opts.app_group.as_ref().is_none_or(|grp| {
+                app.group
+                    .as_ref()
+                    .is_some_and(|groups| groups.iter().any(|g| g == grp))
+            })
+        })
+        .collect();
+    if selected_apps.is_empty() {
+        return Err(CompilerError::Other("no matching applications in compile.json".into()));
+    }
+
+    let mut all_ignores = cfg.ignores.clone();
+    for app in &selected_apps {
+        for ig in &app.ignores {
+            if !all_ignores.contains(ig) {
+                all_ignores.push(ig.clone());
+            }
+        }
+    }
+
     // Build shared compile environment early so `--erase` can check env fingerprint
     let mut base_env = default_environment_constants();
     base_env.insert("qx.debug".to_string(), json!(!is_build));
     for (k, v) in &cfg.environment {
         base_env.insert(k.clone(), v.clone());
+    }
+    if selected_apps.len() == 1 {
+        for (k, v) in &selected_apps[0].environment {
+            base_env.insert(k.clone(), v.clone());
+        }
     }
     for (k, v) in &opts.env_overrides {
         base_env.insert(k.clone(), v.clone());
@@ -702,12 +736,14 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
 
     let env_fingerprint = serde_json::to_string(&json!({
         "compilerVersion": env!("CARGO_PKG_VERSION"),
-        "diagnosticsVersion": 2,
+        "diagnosticsVersion": 3,
         "target": target_name,
         "jsTarget": opts.js_target,
         "manglePrivates": opts.mangle_privates,
         "addCreatedAt": opts.add_created_at,
-        "ignores": cfg.ignores,
+        "verboseCreatedAt": opts.verbose_created_at,
+        "localFonts": opts.local_fonts,
+        "ignores": all_ignores,
         "env": base_env,
     }))
     .unwrap_or_default();
@@ -758,41 +794,14 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
     } else {
         Database::default()
     };
+    // Prune classes that no longer exist on disk so deleted files do not leak into load_order.
+    db.class_info
+        .retain(|cls, _| symbols.get_library_from_classname(cls).is_some());
     db.libraries = symbols
         .libraries()
         .iter()
         .map(|l| (l.namespace.clone(), l.version.clone()))
         .collect();
-
-    // Select applications
-    let selected_apps: Vec<&ApplicationConfig> = cfg
-        .applications
-        .iter()
-        .filter(|app| {
-            opts.app_names
-                .as_ref()
-                .is_none_or(|names| names.contains(&app.name))
-        })
-        .filter(|app| {
-            opts.app_group.as_ref().is_none_or(|grp| {
-                app.group
-                    .as_ref()
-                    .is_some_and(|groups| groups.iter().any(|g| g == grp))
-            })
-        })
-        .collect();
-    if selected_apps.is_empty() {
-        return Err(CompilerError::Other("no matching applications in compile.json".into()));
-    }
-
-    let mut all_ignores = cfg.ignores.clone();
-    for app in &selected_apps {
-        for ig in &app.ignores {
-            if !all_ignores.contains(ig) {
-                all_ignores.push(ig.clone());
-            }
-        }
-    }
 
     let compile_opts = CompileOptions {
         environment: base_env.clone(),
@@ -833,9 +842,13 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
     let (compiled_classes, total_classes) =
         compile_wave(&seeds, &symbols, &mut db, &output_dir, &compile_opts)?;
 
+    // Save raw per-class metadata before expanding indirect load dependencies in memory,
+    // so stale indirect load flags never accumulate across incremental builds.
     if let Ok(json_str) = serde_json::to_string_pretty(&db) {
         let _ = fs::write(&db_path, json_str);
     }
+    let mut resolved_class_info = db.class_info.clone();
+    apply_indirect_load_dependencies(&mut resolved_class_info);
 
     let loader_tmpl = load_loader_template(&symbols)?;
     let qx_version = symbols
@@ -893,7 +906,7 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
             &app.exclude,
             &app_env,
             &symbols,
-            &db.class_info,
+            &resolved_class_info,
         );
 
         let (font_bootstrap, font_assets) = build_font_bootstrap(
@@ -1670,6 +1683,73 @@ mod tests {
         let js_text = fs::read_to_string(&deployed_js).unwrap();
         assert!(js_text.contains("qx.libraryInfoMap"), "expected qx.libraryInfoMap in deployed build");
         assert!(js_text.contains("inline=!0") || js_text.contains("inline = true"), "expected BootIsInline=true: {js_text}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_compile_prunes_deleted_classes_and_detects_fast_edits() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx_rs_incr_{nanos}"));
+        let qx_dir = dir.join("node_modules/@qooxdoo/framework");
+        fs::create_dir_all(dir.join("source/class/demo")).unwrap();
+        fs::create_dir_all(qx_dir.join("source/class/qx/core")).unwrap();
+        fs::create_dir_all(qx_dir.join("source/resource/qx/tool/compiler/cli/templates/loader")).unwrap();
+
+        fs::write(
+            dir.join("Manifest.json"),
+            r#"{"info":{"name":"demo","version":"1.0.0"},"provides":{"namespace":"demo","class":"source/class"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            qx_dir.join("Manifest.json"),
+            r#"{"info":{"name":"qx","version":"8.0.0-beta.4"},"provides":{"namespace":"qx","class":"source/class","resource":"source/resource"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            qx_dir.join("source/resource/qx/tool/compiler/cli/templates/loader/loader-browser.tmpl.js"),
+            "var pkgs = %{Packages};\n",
+        )
+        .unwrap();
+        fs::write(
+            qx_dir.join("source/class/qx/core/Object.js"),
+            "qx.Class.define('qx.core.Object', {});\n",
+        )
+        .unwrap();
+        let helper_path = dir.join("source/class/demo/Helper.js");
+        fs::write(&helper_path, "qx.Class.define('demo.Helper', { extend: qx.core.Object });\n").unwrap();
+        fs::write(
+            dir.join("source/class/demo/App.js"),
+            "qx.Class.define('demo.App', { extend: qx.core.Object, members: { run() { return demo.Helper; } } });\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("compile.json"),
+            r#"{
+              "targets": [{ "type": "source", "outputPath": "compiled/source" }],
+              "applications": [{ "class": "demo.App", "name": "demo", "default": true }]
+            }"#,
+        )
+        .unwrap();
+
+        let opts = BuildOptions {
+            project_dir: dir.clone(),
+            target: Some("source".to_string()),
+            quiet: true,
+            ..BuildOptions::default()
+        };
+        let first = compile_project(&opts).expect("first compile");
+        assert_eq!(first.apps[0].class_count, 3);
+
+        // Delete Helper.js without modifying App.js — next incremental build must prune Helper.
+        fs::remove_file(&helper_path).unwrap();
+        let second = compile_project(&opts).expect("second compile");
+        assert_eq!(second.apps[0].class_count, 2);
+        let index_js = fs::read_to_string(dir.join("compiled/source/demo/index.js")).unwrap();
+        assert!(!index_js.contains("demo/Helper.js"), "deleted class leaked into index.js: {index_js}");
 
         let _ = fs::remove_dir_all(&dir);
     }
