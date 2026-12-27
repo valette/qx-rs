@@ -109,8 +109,11 @@ mod tests {
     }
 
     #[test]
-    fn desk_ui_db_parity() {
-        let project_dir = Path::new("/home/valette/git/desk-dev/desk-ui");
+    fn project_db_parity() {
+        let Ok(project_str) = std::env::var("QX_RS_PARITY_PROJECT") else {
+            return;
+        };
+        let project_dir = Path::new(&project_str);
         let db_path = project_dir.join("compiled/source/db.json");
         if !db_path.is_file() {
             return;
