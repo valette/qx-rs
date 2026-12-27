@@ -559,7 +559,12 @@ fn extract_class_meta(
 ) -> Option<Value> {
     let source = fs::read_to_string(src_path).ok()?;
     let allocator = Allocator::default();
-    let ret = Parser::new(&allocator, &source, SourceType::cjs().with_jsx(true)).parse();
+    let source_type = match src_path.extension().and_then(|e| e.to_str()) {
+        Some("ts") => SourceType::ts(),
+        Some("tsx") => SourceType::tsx(),
+        _ => SourceType::cjs().with_jsx(true),
+    };
+    let ret = Parser::new(&allocator, &source, source_type).parse();
     let comments = &ret.program.comments;
     let lines = LineIndex::new(&source);
 
@@ -787,24 +792,27 @@ fn extract_class_ref_list(expr: &Expression<'_>) -> Vec<Value> {
 }
 
 fn apply_inheritance_pass(all_meta: &mut IndexMap<String, Value>) {
-    // Build quick lookup tables for superClass, mixins, interfaces, member names
-    let mut parents: IndexMap<String, (Option<String>, Vec<String>, Vec<String>)> =
-        IndexMap::new();
+    // Build quick lookup tables for superClass(es), mixins, interfaces, member names
+    let mut parents: IndexMap<String, (Vec<String>, Vec<String>, Vec<String>)> = IndexMap::new();
     let mut member_sets: IndexMap<String, HashSet<String>> = IndexMap::new();
     let mut descendants: IndexMap<String, Vec<String>> = IndexMap::new();
     let mut implementations: IndexMap<String, Vec<String>> = IndexMap::new();
 
     for (cls, val) in all_meta.iter() {
-        let sup = val
-            .get("superClass")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let sups: Vec<String> = match val.get("superClass") {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect(),
+            _ => Vec::new(),
+        };
         let mixins: Vec<String> = val
             .get("mixins")
             .and_then(|v| v.as_array())
             .map(|a| {
                 a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .filter_map(|x| x.as_str().map(String::from))
                     .collect()
             })
             .unwrap_or_default();
@@ -813,12 +821,12 @@ fn apply_inheritance_pass(all_meta: &mut IndexMap<String, Value>) {
             .and_then(|v| v.as_array())
             .map(|a| {
                 a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .filter_map(|x| x.as_str().map(String::from))
                     .collect()
             })
             .unwrap_or_default();
 
-        if let Some(ref s) = sup {
+        for s in &sups {
             descendants.entry(s.clone()).or_default().push(cls.clone());
         }
         for i in &ifaces {
@@ -840,7 +848,7 @@ fn apply_inheritance_pass(all_meta: &mut IndexMap<String, Value>) {
             .map(|o| o.keys().cloned().collect())
             .unwrap_or_default();
         member_sets.insert(cls.clone(), mset);
-        parents.insert(cls.clone(), (sup, mixins, ifaces));
+        parents.insert(cls.clone(), (sups, mixins, ifaces));
     }
 
     for (cls, val) in all_meta.iter_mut() {
@@ -849,11 +857,15 @@ fn apply_inheritance_pass(all_meta: &mut IndexMap<String, Value>) {
                 let mut d = desc.clone();
                 d.sort();
                 obj.insert("descendants".to_string(), json!(d));
+            } else {
+                obj.remove("descendants");
             }
             if let Some(imps) = implementations.get(cls) {
                 let mut im = imps.clone();
                 im.sort();
                 obj.insert("implementations".to_string(), json!(im));
+            } else {
+                obj.remove("implementations");
             }
 
             if let Some(members) = obj.get_mut("members").and_then(|v| v.as_object_mut()) {
@@ -865,10 +877,16 @@ fn apply_inheritance_pass(all_meta: &mut IndexMap<String, Value>) {
                     let mut appears_in: Vec<String> = Vec::new();
                     let mut visited = HashSet::new();
 
-                    let mut cur = parents.get(cls).and_then(|p| p.0.clone());
-                    while let Some(sup_name) = cur {
+                    let mut queue: Vec<String> = parents
+                        .get(cls)
+                        .map(|p| p.0.clone())
+                        .unwrap_or_default();
+                    let mut qi = 0usize;
+                    while qi < queue.len() {
+                        let sup_name = queue[qi].clone();
+                        qi += 1;
                         if !visited.insert(sup_name.clone()) {
-                            break;
+                            continue;
                         }
                         if member_sets
                             .get(&sup_name)
@@ -881,7 +899,7 @@ fn apply_inheritance_pass(all_meta: &mut IndexMap<String, Value>) {
                                 appears_in.push(sup_name.clone());
                             }
                         }
-                        if let Some((next_sup, mixins, ifaces)) = parents.get(&sup_name) {
+                        if let Some((next_sups, mixins, ifaces)) = parents.get(&sup_name) {
                             for extra in mixins.iter().chain(ifaces.iter()) {
                                 if member_sets.get(extra).is_some_and(|s| s.contains(mname))
                                     && !appears_in.contains(extra)
@@ -889,9 +907,7 @@ fn apply_inheritance_pass(all_meta: &mut IndexMap<String, Value>) {
                                     appears_in.push(extra.clone());
                                 }
                             }
-                            cur = next_sup.clone();
-                        } else {
-                            break;
+                            queue.extend(next_sups.iter().cloned());
                         }
                     }
 
@@ -907,6 +923,8 @@ fn apply_inheritance_pass(all_meta: &mut IndexMap<String, Value>) {
 
                     if let Some(of) = overridden_from {
                         mobj.insert("overriddenFrom".to_string(), json!(of));
+                    } else {
+                        mobj.remove("overriddenFrom");
                     }
                     mobj.insert("appearsIn".to_string(), json!(appears_in));
                 }
@@ -967,21 +985,45 @@ pub fn build_meta_database(
         .collect();
 
     let mut all_meta: IndexMap<String, Value> = IndexMap::new();
-    let mut dirty_paths: Vec<(String, PathBuf)> = Vec::new();
+    let mut out_paths: IndexMap<String, PathBuf> = IndexMap::new();
+    let mut dirty_set: HashSet<String> = HashSet::new();
+    let mut prev_meta: IndexMap<String, Value> = IndexMap::new();
     for (cls, opt_val, out_path, was_updated) in results {
         if let Some(val) = opt_val {
+            out_paths.insert(cls.clone(), out_path);
             if was_updated {
-                dirty_paths.push((cls.clone(), out_path));
+                dirty_set.insert(cls.clone());
+            } else {
+                prev_meta.insert(cls.clone(), val.clone());
             }
             all_meta.insert(cls, val);
         }
     }
 
-    let updated_classes = dirty_paths.len();
-    if updated_classes > 0 {
+    // Also run inheritance pass whenever any class was added, modified, or removed.
+    let db_classnames_changed = fs::read_to_string(meta_dir.join("db.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("classnames")?.as_array().map(|a| a.len()))
+        != Some(all_meta.len());
+
+    let mut updated_classes = dirty_set.len();
+    if updated_classes > 0 || db_classnames_changed {
         apply_inheritance_pass(&mut all_meta);
-        // Write all updated class meta files in parallel
-        dirty_paths.par_iter().for_each(|(cls, out_path)| {
+        let to_write: Vec<(String, PathBuf)> = all_meta
+            .iter()
+            .filter_map(|(cls, val)| {
+                let changed = dirty_set.contains(cls)
+                    || prev_meta.get(cls).is_none_or(|old| old != val);
+                if changed {
+                    out_paths.get(cls).map(|p| (cls.clone(), p.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        updated_classes = to_write.len();
+        to_write.par_iter().for_each(|(cls, out_path)| {
             if let Some(val) = all_meta.get(cls) {
                 if let Some(parent) = out_path.parent() {
                     let _ = fs::create_dir_all(parent);
@@ -1104,5 +1146,68 @@ qx.Class.define("demo.Sample", {
         let src = "/*\n * The *qx.ui.form* namespace.\n */\n";
         let desc = extract_file_description(src).expect("description should be extracted");
         assert!(desc.contains("qx.ui.form"));
+    }
+
+    #[test]
+    fn incremental_meta_updates_parent_descendants_and_array_superclass() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx_meta_incr_{nanos}"));
+        let cls_dir = dir.join("source/class/demo");
+        fs::create_dir_all(&cls_dir).unwrap();
+        fs::write(
+            dir.join("Manifest.json"),
+            r#"{"info":{"name":"demo","version":"1.0.0"},"provides":{"namespace":"demo","class":"source/class"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            cls_dir.join("IBaseA.js"),
+            "qx.Interface.define('demo.IBaseA', { members: { ping() {} } });\n",
+        )
+        .unwrap();
+        fs::write(
+            cls_dir.join("IBaseB.js"),
+            "qx.Interface.define('demo.IBaseB', {});\n",
+        )
+        .unwrap();
+        fs::write(
+            cls_dir.join("Parent.js"),
+            "qx.Class.define('demo.Parent', {});\n",
+        )
+        .unwrap();
+
+        let syms1 = LibrarySymbolTable::from_library_dirs(&[dir.clone()]).unwrap();
+        build_meta_database(&dir, &syms1).expect("first meta build");
+
+        // Add Child and multi-extending interface without touching Parent/IBaseA/IBaseB.
+        fs::write(
+            cls_dir.join("Child.js"),
+            "qx.Class.define('demo.Child', { extend: demo.Parent });\n",
+        )
+        .unwrap();
+        fs::write(
+            cls_dir.join("ICombo.js"),
+            "qx.Interface.define('demo.ICombo', { extend: [demo.IBaseA, demo.IBaseB] });\n",
+        )
+        .unwrap();
+
+        let syms2 = LibrarySymbolTable::from_library_dirs(&[dir.clone()]).unwrap();
+        build_meta_database(&dir, &syms2).expect("second meta build");
+
+        let parent_disk: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("compiled/meta/demo/Parent.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parent_disk["descendants"], json!(["demo.Child"]));
+
+        let base_a_disk: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("compiled/meta/demo/IBaseA.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(base_a_disk["descendants"], json!(["demo.ICombo"]));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
