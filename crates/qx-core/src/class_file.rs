@@ -181,7 +181,17 @@ const RESERVED_WORDS: &[&str] = &[
     "true", "try", "typeof", "var", "void", "volatile", "while", "with", "yield",
 ];
 
-const DO_NOT_ENCODE_PRIVATES: &[&str] = &["__proto__", "__iterator__", "__dirname", "__filename"];
+const DO_NOT_ENCODE_PRIVATES: &[&str] = &[
+    "__proto__",
+    "__iterator__",
+    "__dirname",
+    "__filename",
+    "__esModule",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+];
 
 fn is_system_check(name: &str) -> bool {
     SYSTEM_CHECKS.contains(&name)
@@ -192,7 +202,11 @@ fn is_reserved_word(name: &str) -> bool {
 }
 
 fn is_valid_private_name(name: &str) -> bool {
-    if !name.starts_with("__") || DO_NOT_ENCODE_PRIVATES.contains(&name) || name.contains("__P_") {
+    if !name.starts_with("__")
+        || (name.len() > 4 && name.ends_with("__"))
+        || DO_NOT_ENCODE_PRIVATES.contains(&name)
+        || name.contains("__P_")
+    {
         return false;
     }
     name.bytes()
@@ -1495,6 +1509,61 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
                 obj.properties
                     .push(ObjectPropertyKind::ObjectProperty(ArenaBox::new_in(prop, &self.builder)));
             }
+        }
+
+        // Pre-register declared private members, statics, and property hooks before walking
+        // construct/destruct/defer so string references to declared privates are not blocked
+        // simply because they appear earlier in source order.
+        let mut declared_privates: Vec<(String, Span)> = Vec::new();
+        for prop_kind in obj.properties.iter() {
+            let ObjectPropertyKind::ObjectProperty(prop) = prop_kind else {
+                continue;
+            };
+            let Some(section) = prop_key_name(&prop.key) else {
+                continue;
+            };
+            match section.as_str() {
+                "members" | "statics" => {
+                    if let Expression::ObjectExpression(sec_obj) = &prop.value {
+                        for entry_kind in &sec_obj.properties {
+                            if let ObjectPropertyKind::ObjectProperty(entry) = entry_kind
+                                && let Some(entry_name) = prop_key_name(&entry.key)
+                                && is_valid_private_name(&entry_name)
+                            {
+                                declared_privates.push((entry_name, entry.key.span()));
+                            }
+                        }
+                    }
+                }
+                "properties" => {
+                    if let Expression::ObjectExpression(props_obj) = &prop.value {
+                        for pkind in &props_obj.properties {
+                            if let ObjectPropertyKind::ObjectProperty(pd) = pkind
+                                && let Expression::ObjectExpression(cfg) = &pd.value
+                            {
+                                for fkind in &cfg.properties {
+                                    if let ObjectPropertyKind::ObjectProperty(field) = fkind
+                                        && matches!(
+                                            prop_key_name(&field.key).as_deref(),
+                                            Some("apply" | "transform" | "isEqual")
+                                        )
+                                        && let Expression::StringLiteral(s) = &field.value
+                                    {
+                                        let hook = js_str(&s.value);
+                                        if is_valid_private_name(hook) {
+                                            declared_privates.push((hook.to_string(), s.span));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (name, span) in declared_privates {
+            self.encode_private(&name, true, span);
         }
 
         // Traverse each top-level property of the class definition
@@ -2922,6 +2991,42 @@ mod tests {
         assert!(
             !deps.contains_key("qx.ui.core.Widget"),
             "short-circuited false && cond branch should eliminate dead dep: {deps:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_mangling_preserves_interop_dunders_and_handles_string_before_member() {
+        let (dir, symbols) = make_temp_symbols();
+        let src = r#"
+            qx.Class.define("demo.App", {
+                construct: function (el, mod) {
+                    this["__secret"] = el.__data__ || mod.__esModule;
+                },
+                members: {
+                    __secret: null
+                }
+            });
+        "#;
+        let res = compile_class(
+            src,
+            &dir.join("source/class/demo/App.js"),
+            "demo.App",
+            "demo",
+            &symbols,
+            &CompileOptions::default(),
+            Some("__P_2_"),
+        )
+        .expect("compile");
+        let code = res.code.unwrap();
+        assert!(code.contains("el.__data__"), "dunder __data__ must not be mangled: {code}");
+        assert!(code.contains("mod.__esModule"), "__esModule must not be mangled: {code}");
+        assert!(code.contains("\"__secret__P_2_0\""), "pre-declared private string should mangle: {code}");
+        assert!(code.contains("__secret__P_2_0: null"), "private member should mangle: {code}");
+        assert!(
+            res.db_class_info.markers.is_none(),
+            "unexpected markers: {:?}",
+            res.db_class_info.markers
         );
         let _ = fs::remove_dir_all(&dir);
     }
