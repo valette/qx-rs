@@ -813,6 +813,7 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
         },
         ignores: all_ignores,
         add_created_at: opts.add_created_at || opts.verbose_created_at,
+        verbose_created_at: opts.verbose_created_at,
         emit_code: true,
         js_target: opts.js_target.clone(),
     };

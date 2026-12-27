@@ -51,6 +51,7 @@ pub struct CompileOptions {
     pub mangle_privates: PrivateMangling,
     pub ignores: Vec<String>,
     pub add_created_at: bool,
+    pub verbose_created_at: bool,
     pub emit_code: bool,
     pub js_target: Option<String>,
 }
@@ -63,6 +64,7 @@ impl Default for CompileOptions {
             mangle_privates: PrivateMangling::Readable,
             ignores: Vec::new(),
             add_created_at: false,
+            verbose_created_at: false,
             emit_code: true,
             js_target: None,
         }
@@ -2353,6 +2355,7 @@ impl<'a, 'b> VisitMut<'a> for ClassAnalyser<'a, 'b> {
 
         // NewExpression
         if let Expression::NewExpression(new_expr) = expr {
+            let new_span = new_expr.span;
             let name = collapse_member_expression(&new_expr.callee);
             if !name.starts_with('(')
                 && !name.starts_with("this.")
@@ -2361,6 +2364,46 @@ impl<'a, 'b> VisitMut<'a> for ClassAnalyser<'a, 'b> {
                 self.require_class(&name, None, None, Some("dynamic"), None);
             }
             walk_mut::walk_new_expression(self, new_expr);
+            if self.opts.add_created_at {
+                let lc = self.line_index.line_col(new_span.start);
+                let inner = expr.take_in(&self.builder);
+                let file_str = format!("{}.js", self.class_name.replace('.', "/"));
+                let mut args = ArenaVec::new_in(&self.builder);
+                args.push(Argument::from(inner));
+                args.push(Argument::from(Expression::new_string_literal(
+                    SPAN,
+                    Str::from_str_in(&file_str, &self.builder),
+                    None,
+                    &self.builder,
+                )));
+                args.push(Argument::from(Expression::new_numeric_literal(
+                    SPAN,
+                    f64::from(lc.line),
+                    None,
+                    NumberBase::Decimal,
+                    &self.builder,
+                )));
+                args.push(Argument::from(Expression::new_numeric_literal(
+                    SPAN,
+                    f64::from(lc.column.unwrap_or(0)),
+                    None,
+                    NumberBase::Decimal,
+                    &self.builder,
+                )));
+                args.push(Argument::from(Expression::new_boolean_literal(
+                    SPAN,
+                    self.opts.verbose_created_at,
+                    &self.builder,
+                )));
+                *expr = Expression::new_call_expression(
+                    SPAN,
+                    expand_member_expression(SPAN, "qx.$$createdAt", &self.builder),
+                    None,
+                    args,
+                    false,
+                    &self.builder,
+                );
+            }
             return;
         }
 
@@ -3124,6 +3167,42 @@ mod tests {
         assert!(!deps.contains_key("demo.Helper"), "dead JSDoc @require leaked: {deps:?}");
         assert!(res.db_class_info.assets.is_none(), "dead JSDoc @asset leaked: {:?}", res.db_class_info.assets);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wraps_new_expressions_when_add_created_at_is_enabled() {
+        let (dir, symbols) = make_temp_symbols();
+        let src = r#"
+            qx.Class.define("demo.App", {
+                members: {
+                    make: function () {
+                        return new qx.ui.core.Widget();
+                    }
+                }
+            });
+        "#;
+        let opts = CompileOptions {
+            add_created_at: true,
+            verbose_created_at: true,
+            ..CompileOptions::default()
+        };
+        let res = compile_class(
+            src,
+            &dir.join("source/class/demo/App.js"),
+            "demo.App",
+            "demo",
+            &symbols,
+            &opts,
+            None,
+        )
+        .expect("compile");
+        let code = res.code.unwrap();
+        assert!(
+            code.contains("qx.$$createdAt(new qx.ui.core.Widget(), \"demo/App.js\", 5,"),
+            "expected qx.$$createdAt wrapper: {code}"
+        );
+        assert!(code.contains(", true)"), "expected verbose flag: {code}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
