@@ -265,10 +265,17 @@ fn load_loader_template(symbols: &LibrarySymbolTable) -> Result<String, Compiler
     let qx_lib = symbols
         .find_library("qx")
         .ok_or_else(|| CompilerError::Other("missing @qooxdoo/framework library (qx)".into()))?;
-    let tmpl_path = qx_lib
-        .root_dir
-        .join(&qx_lib.resource_path)
-        .join("qx/tool/cli/templates/loader/loader-browser.tmpl.js");
+    let res_dir = qx_lib.root_dir.join(&qx_lib.resource_path);
+    let candidates = [
+        res_dir.join("qx/tool/cli/templates/loader/loader-browser.tmpl.js"),
+        res_dir.join("qx/tool/compiler/cli/templates/loader/loader-browser.tmpl.js"),
+    ];
+    let tmpl_path = candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        CompilerError::Other(
+            "missing loader-browser.tmpl.js in @qooxdoo/framework (checked qx/tool/cli/ and qx/tool/compiler/cli/)"
+                .into(),
+        )
+    })?;
     Ok(fs::read_to_string(tmpl_path)?)
 }
 

@@ -120,7 +120,10 @@ fn find_polyfill(project_dir: &Path, rel: &str) -> Option<PathBuf> {
 fn collect_builtin_aliases(project_dir: &Path) -> IndexMap<String, PathBuf> {
     let mut map = IndexMap::new();
     for &(name, rel) in NODE_BUILTINS {
-        if let Some(p) = find_polyfill(project_dir, rel) {
+        let jspm_rel = format!("@jspm/core/nodelibs/browser/{name}.js");
+        if let Some(p) =
+            find_polyfill(project_dir, rel).or_else(|| find_polyfill(project_dir, &jspm_rel))
+        {
             map.insert(name.to_string(), p);
         }
     }
