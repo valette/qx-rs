@@ -107,78 +107,14 @@ enum Commands {
     },
     /// Standalone build and deploy (zero Node.js)
     Deploy {
-        /// Path to the Qooxdoo project directory
-        #[arg(default_value = ".")]
-        project_dir: PathBuf,
+        #[command(flatten)]
+        common: CommonBuildArgs,
         /// Deployment output directory
         #[arg(short = 'o', long)]
         out: PathBuf,
-        /// Config file path (default: <project_dir>/compile.json)
-        #[arg(short = 'c', long)]
-        config_file: Option<PathBuf>,
-        /// Prefix applied to the intermediate build output path
-        #[arg(long)]
-        output_path_prefix: Option<PathBuf>,
-        /// Compile for the given locale(s) (repeatable)
-        #[arg(short = 'l', long = "locale")]
-        locales: Vec<String>,
-        /// Override environment setting (repeatable, key=value)
-        #[arg(long = "set-env")]
-        set_env: Vec<String>,
-        /// Application name(s) to deploy (comma-separated)
-        #[arg(long)]
-        app_name: Option<String>,
-        /// Override application class
-        #[arg(long)]
-        app_class: Option<String>,
-        /// Override application theme class
-        #[arg(long)]
-        app_theme: Option<String>,
-        /// Deploy only applications belonging to this group
-        #[arg(long)]
-        app_group: Option<String>,
-        /// Clean build and deploy directories first
-        #[arg(short = 'D', long)]
-        clean: bool,
-        /// Automatically erase build directory when environment or compiler version changes
-        #[arg(short = 'e', long, default_value_t = true, action = clap::ArgAction::Set)]
-        erase: bool,
         /// Keep source maps in deployed output
         #[arg(short = 'm', long)]
         source_maps: bool,
-        /// Embed sourcesContent in source maps
-        #[arg(long)]
-        save_source_in_map: bool,
-        /// Emit source map paths relative to project directory
-        #[arg(long)]
-        source_map_relative_paths: bool,
-        /// Downlevel JS syntax to target (e.g. es2015, es2018, chrome80, or browserslist query)
-        #[arg(long)]
-        js_target: Option<String>,
-        /// Inline local external scripts (urisBefore) into index.js
-        #[arg(long)]
-        inline_external_scripts: bool,
-        /// Whether to mangle private identifiers (__foo)
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        mangle_privates: bool,
-        /// Write <app>/compile-info.json summary
-        #[arg(long)]
-        write_compile_info: bool,
-        /// Write all translation entries instead of only referenced msgids
-        #[arg(long)]
-        write_all_translations: bool,
-        /// Prefer local font files over CDNs
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        local_fonts: bool,
-        /// Treat compiler warnings and missing modules as fatal errors
-        #[arg(short = 'E', long)]
-        warn_as_error: bool,
-        /// Enable verbose progress logging
-        #[arg(short = 'v', long)]
-        verbose: bool,
-        /// Suppress normal progress output
-        #[arg(short = 'q', long)]
-        quiet: bool,
     },
     /// Generate compiled/meta/*.json and db.json API metadata natively in Rust
     Meta {
@@ -192,16 +128,13 @@ enum Commands {
 }
 
 #[derive(Args)]
-struct CompileArgs {
+struct CommonBuildArgs {
     /// Path to the Qooxdoo project directory
     #[arg(default_value = ".")]
     project_dir: PathBuf,
     /// Config file path (default: <project_dir>/compile.json)
     #[arg(short = 'c', long)]
     config_file: Option<PathBuf>,
-    /// Target type: source or build (defaults to compile.json's defaultTarget)
-    #[arg(short = 't', long)]
-    target: Option<String>,
     /// Prefix applied to the target's output path
     #[arg(long)]
     output_path_prefix: Option<PathBuf>,
@@ -223,24 +156,15 @@ struct CompileArgs {
     /// Compile only applications belonging to this group
     #[arg(long)]
     app_group: Option<String>,
-    /// Log changed file paths that trigger watch rebuilds
-    #[arg(long)]
-    watch_debug: bool,
     /// Delete target output directory before compiling
     #[arg(short = 'D', long)]
     clean: bool,
     /// Automatically erase output directory when environment or compiler version changes
     #[arg(short = 'e', long, default_value_t = true, action = clap::ArgAction::Set)]
     erase: bool,
-    /// Minification mode for build target: off, minify, or mangle
-    #[arg(short = 'm', long, default_value = "mangle", value_parser = ["off", "minify", "mangle"])]
-    minify: String,
     /// Whether to mangle private identifiers (__foo)
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     mangle_privates: bool,
-    /// Save unminified index.js.unminified (build target only)
-    #[arg(short = 'u', long)]
-    save_unminified: bool,
     /// Embed sourcesContent in source maps
     #[arg(long)]
     save_source_in_map: bool,
@@ -253,12 +177,6 @@ struct CompileArgs {
     /// Inline local external scripts (urisBefore) into index.js
     #[arg(long)]
     inline_external_scripts: bool,
-    /// Inject qx.$$createdAt metadata on objects
-    #[arg(long)]
-    add_created_at: bool,
-    /// Include stack traces in qx.$$createdAt metadata
-    #[arg(long)]
-    verbose_created_at: bool,
     /// Write qx.libraryInfoMap into environment settings
     #[arg(short = 'I', long, default_value_t = true, action = clap::ArgAction::Set)]
     write_library_info: bool,
@@ -268,12 +186,6 @@ struct CompileArgs {
     /// Write all translation entries instead of only referenced msgids
     #[arg(long)]
     write_all_translations: bool,
-    /// Update source .po files with newly discovered translation strings
-    #[arg(long)]
-    update_po_files: bool,
-    /// Policy for library translation strings when updating .po files
-    #[arg(long, default_value = "ignore", value_parser = ["ignore", "untranslated", "all"])]
-    library_po: String,
     /// Prefer local font files over CDNs
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     local_fonts: bool,
@@ -288,14 +200,12 @@ struct CompileArgs {
     quiet: bool,
 }
 
-impl CompileArgs {
+impl CommonBuildArgs {
     fn to_build_options(&self) -> Result<BuildOptions, String> {
         let env_overrides = parse_set_env(&self.set_env)?;
         Ok(BuildOptions {
             project_dir: self.project_dir.clone(),
             config_file: self.config_file.clone(),
-            target: self.target.clone(),
-            out_dir_override: None,
             output_path_prefix: self.output_path_prefix.clone(),
             locales_override: if self.locales.is_empty() {
                 None
@@ -309,25 +219,64 @@ impl CompileArgs {
             app_group: self.app_group.clone(),
             clean: self.clean,
             erase: self.erase,
-            minify: self.minify.clone(),
             mangle_privates: self.mangle_privates,
-            save_unminified: self.save_unminified,
             save_source_in_map: self.save_source_in_map,
             source_map_relative_paths: self.source_map_relative_paths,
             js_target: self.js_target.clone(),
             inline_external_scripts: self.inline_external_scripts,
-            add_created_at: self.add_created_at,
-            verbose_created_at: self.verbose_created_at,
             write_library_info: self.write_library_info,
             write_compile_info: self.write_compile_info,
             write_all_translations: self.write_all_translations,
-            update_po_files: self.update_po_files,
-            library_po: self.library_po.clone(),
             local_fonts: self.local_fonts,
             warn_as_error: self.warn_as_error,
             verbose: self.verbose,
             quiet: self.quiet,
+            ..BuildOptions::default()
         })
+    }
+}
+
+#[derive(Args)]
+struct CompileArgs {
+    #[command(flatten)]
+    common: CommonBuildArgs,
+    /// Target type: source or build (defaults to compile.json's defaultTarget)
+    #[arg(short = 't', long)]
+    target: Option<String>,
+    /// Log changed file paths that trigger watch rebuilds
+    #[arg(long)]
+    watch_debug: bool,
+    /// Minification mode for build target: off, minify, or mangle
+    #[arg(short = 'm', long, default_value = "mangle", value_parser = ["off", "minify", "mangle"])]
+    minify: String,
+    /// Save unminified index.js.unminified (build target only)
+    #[arg(short = 'u', long)]
+    save_unminified: bool,
+    /// Inject qx.$$createdAt metadata on objects
+    #[arg(long)]
+    add_created_at: bool,
+    /// Include stack traces in qx.$$createdAt metadata
+    #[arg(long)]
+    verbose_created_at: bool,
+    /// Update source .po files with newly discovered translation strings
+    #[arg(long)]
+    update_po_files: bool,
+    /// Policy for library translation strings when updating .po files
+    #[arg(long, default_value = "ignore", value_parser = ["ignore", "untranslated", "all"])]
+    library_po: String,
+}
+
+impl CompileArgs {
+    fn to_build_options(&self) -> Result<BuildOptions, String> {
+        let mut opts = self.common.to_build_options()?;
+        opts.target = self.target.clone();
+        opts.minify = self.minify.clone();
+        opts.save_unminified = self.save_unminified;
+        opts.add_created_at = self.add_created_at;
+        opts.verbose_created_at = self.verbose_created_at;
+        opts.update_po_files = self.update_po_files;
+        opts.library_po = self.library_po.clone();
+        Ok(opts)
     }
 }
 
@@ -431,68 +380,21 @@ fn main() -> ExitCode {
             run_serve(opts, args.watch_debug, host, listen_port, show_startpage)
         }
         Commands::Deploy {
-            project_dir,
+            common,
             out,
-            config_file,
-            output_path_prefix,
-            locales,
-            set_env,
-            app_name,
-            app_class,
-            app_theme,
-            app_group,
-            clean,
-            erase,
             source_maps,
-            save_source_in_map,
-            source_map_relative_paths,
-            js_target,
-            inline_external_scripts,
-            mangle_privates,
-            write_compile_info,
-            write_all_translations,
-            local_fonts,
-            warn_as_error,
-            verbose,
-            quiet,
         } => {
-            let env_overrides = match parse_set_env(&set_env) {
-                Ok(m) => m,
+            let build = match common.to_build_options() {
+                Ok(b) => b,
                 Err(e) => {
                     eprintln!("{e}");
                     return ExitCode::FAILURE;
                 }
             };
             run_deploy(&DeployOptions {
-                project_dir,
                 deploy_dir: out,
-                config_file,
-                output_path_prefix,
-                locales_override: if locales.is_empty() {
-                    None
-                } else {
-                    Some(locales)
-                },
-                env_overrides,
-                app_names: parse_app_names(app_name.as_deref()),
-                app_class_override: app_class,
-                app_theme_override: app_theme,
-                app_group,
-                clean,
-                erase,
                 source_maps,
-                save_source_in_map,
-                source_map_relative_paths,
-                js_target,
-                inline_external_scripts,
-                write_library_info: true,
-                write_compile_info,
-                write_all_translations,
-                local_fonts,
-                mangle_privates,
-                warn_as_error,
-                verbose,
-                quiet,
+                build,
             })
         }
         Commands::Meta {
@@ -1261,7 +1163,7 @@ fn run_watch_loop(
 fn run_deploy(opts: &DeployOptions) -> ExitCode {
     match deploy_project(opts) {
         Ok(summary) => {
-            if !opts.quiet {
+            if !opts.build.quiet {
                 println!(
                     "Deployed {} app(s) -> {} in {:.2} ms",
                     summary.apps.len(),

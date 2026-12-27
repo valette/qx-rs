@@ -145,61 +145,17 @@ pub struct CompileSummary {
 
 #[derive(Debug, Clone)]
 pub struct DeployOptions {
-    pub project_dir: PathBuf,
     pub deploy_dir: PathBuf,
-    pub config_file: Option<PathBuf>,
-    pub output_path_prefix: Option<PathBuf>,
-    pub locales_override: Option<Vec<String>>,
-    pub env_overrides: IndexMap<String, Value>,
-    pub app_names: Option<Vec<String>>,
-    pub app_class_override: Option<String>,
-    pub app_theme_override: Option<String>,
-    pub app_group: Option<String>,
-    pub clean: bool,
-    pub erase: bool,
     pub source_maps: bool,
-    pub save_source_in_map: bool,
-    pub source_map_relative_paths: bool,
-    pub js_target: Option<String>,
-    pub inline_external_scripts: bool,
-    pub write_library_info: bool,
-    pub write_compile_info: bool,
-    pub write_all_translations: bool,
-    pub local_fonts: bool,
-    pub mangle_privates: bool,
-    pub warn_as_error: bool,
-    pub verbose: bool,
-    pub quiet: bool,
+    pub build: BuildOptions,
 }
 
 impl Default for DeployOptions {
     fn default() -> Self {
         Self {
-            project_dir: PathBuf::from("."),
             deploy_dir: PathBuf::from("compiled/dist"),
-            config_file: None,
-            output_path_prefix: None,
-            locales_override: None,
-            env_overrides: IndexMap::new(),
-            app_names: None,
-            app_class_override: None,
-            app_theme_override: None,
-            app_group: None,
-            clean: false,
-            erase: true,
             source_maps: false,
-            save_source_in_map: false,
-            source_map_relative_paths: false,
-            js_target: None,
-            inline_external_scripts: false,
-            write_library_info: true,
-            write_compile_info: false,
-            write_all_translations: false,
-            local_fonts: true,
-            mangle_privates: true,
-            warn_as_error: false,
-            verbose: false,
-            quiet: false,
+            build: BuildOptions::default(),
         }
     }
 }
@@ -1405,42 +1361,20 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
 }
 
 pub fn deploy_project(opts: &DeployOptions) -> Result<CompileSummary, CompilerError> {
-    let summary = compile_project(&BuildOptions {
-        project_dir: opts.project_dir.clone(),
-        config_file: opts.config_file.clone(),
-        target: Some("build".to_string()),
-        out_dir_override: None,
-        output_path_prefix: opts.output_path_prefix.clone(),
-        locales_override: opts.locales_override.clone(),
-        env_overrides: opts.env_overrides.clone(),
-        app_names: opts.app_names.clone(),
-        app_class_override: opts.app_class_override.clone(),
-        app_theme_override: opts.app_theme_override.clone(),
-        app_group: opts.app_group.clone(),
-        clean: opts.clean,
-        erase: opts.erase,
-        minify: "mangle".to_string(),
-        mangle_privates: opts.mangle_privates,
-        save_unminified: false,
-        save_source_in_map: opts.save_source_in_map,
-        source_map_relative_paths: opts.source_map_relative_paths,
-        js_target: opts.js_target.clone(),
-        inline_external_scripts: opts.inline_external_scripts,
-        add_created_at: false,
-        verbose_created_at: false,
-        write_library_info: opts.write_library_info,
-        write_compile_info: opts.write_compile_info,
-        write_all_translations: opts.write_all_translations,
-        update_po_files: false,
-        library_po: "ignore".to_string(),
-        local_fonts: opts.local_fonts,
-        warn_as_error: opts.warn_as_error,
-        verbose: opts.verbose,
-        quiet: opts.quiet,
-    })?;
+    let mut build_opts = opts.build.clone();
+    build_opts.target = Some("build".to_string());
+    build_opts.out_dir_override = None;
+    build_opts.minify = "mangle".to_string();
+    build_opts.save_unminified = false;
+    build_opts.add_created_at = false;
+    build_opts.verbose_created_at = false;
+    build_opts.update_po_files = false;
+    build_opts.library_po = "ignore".to_string();
+
+    let summary = compile_project(&build_opts)?;
     let build_out = &summary.output_dir;
 
-    if opts.clean && opts.deploy_dir.exists() {
+    if opts.build.clean && opts.deploy_dir.exists() {
         let _ = fs::remove_dir_all(&opts.deploy_dir);
     }
     fs::create_dir_all(&opts.deploy_dir)?;
@@ -1661,11 +1595,14 @@ mod tests {
 
         let deploy_dir = dir.join("dist-out");
         let summary = deploy_project(&DeployOptions {
-            project_dir: dir.clone(),
             deploy_dir: deploy_dir.clone(),
-            clean: true,
-            quiet: true,
-            ..DeployOptions::default()
+            source_maps: false,
+            build: BuildOptions {
+                project_dir: dir.clone(),
+                clean: true,
+                quiet: true,
+                ..BuildOptions::default()
+            },
         })
         .expect("deploy_project");
 
