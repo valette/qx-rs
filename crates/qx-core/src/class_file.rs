@@ -540,25 +540,47 @@ impl<'a> VisitMut<'a> for EnvFolder<'a> {
             return;
         }
 
-        // Logical `&&` / `||` on literals
+        // Conditional `literal ? a : b`
+        if let Expression::ConditionalExpression(cond) = expr
+            && let Some(test_val) = LiteralVal::from_expr(&cond.test)
+        {
+            *expr = if test_val.is_truthy() {
+                cond.consequent.take_in(&self.builder)
+            } else {
+                cond.alternate.take_in(&self.builder)
+            };
+            return;
+        }
+
+        // Logical `&&`, `||`, `??` following JavaScript operand-returning & short-circuit semantics
         if let Expression::LogicalExpression(log) = expr
-            && let (Some(left), Some(right)) = (
-                LiteralVal::from_expr(&log.left),
-                LiteralVal::from_expr(&log.right),
-            )
+            && let Some(left) = LiteralVal::from_expr(&log.left)
         {
             match log.operator {
                 LogicalOperator::And => {
-                    let res = left.is_truthy() && right.is_truthy();
-                    *expr = Expression::new_boolean_literal(span, res, &self.builder);
+                    *expr = if left.is_truthy() {
+                        log.right.take_in(&self.builder)
+                    } else {
+                        log.left.take_in(&self.builder)
+                    };
                     return;
                 }
                 LogicalOperator::Or => {
-                    let res = left.is_truthy() || right.is_truthy();
-                    *expr = Expression::new_boolean_literal(span, res, &self.builder);
+                    *expr = if left.is_truthy() {
+                        log.left.take_in(&self.builder)
+                    } else {
+                        log.right.take_in(&self.builder)
+                    };
                     return;
                 }
-                _ => {}
+                LogicalOperator::Coalesce => {
+                    *expr = if matches!(left, LiteralVal::Null) {
+                        log.right.take_in(&self.builder)
+                    } else {
+                        log.left.take_in(&self.builder)
+                    };
+                    return;
+                }
             }
         }
 
@@ -571,28 +593,50 @@ impl<'a> VisitMut<'a> for EnvFolder<'a> {
         {
             let folded = match bin.operator {
                 BinaryOperator::Addition => match (&left, &right) {
-                    (LiteralVal::Num(a), LiteralVal::Num(b)) => Some(LiteralVal::Num(a + b)),
-                    (LiteralVal::Str(a), LiteralVal::Str(b)) => Some(LiteralVal::Str(format!("{a}{b}"))),
-                    (LiteralVal::Str(a), LiteralVal::Num(b)) => Some(LiteralVal::Str(format!("{a}{b}"))),
-                    (LiteralVal::Num(a), LiteralVal::Str(b)) => Some(LiteralVal::Str(format!("{a}{b}"))),
+                    (LiteralVal::Num(a), LiteralVal::Num(b)) if (a + b).is_finite() => {
+                        Some(LiteralVal::Num(a + b))
+                    }
+                    (LiteralVal::Str(a), LiteralVal::Str(b)) => {
+                        Some(LiteralVal::Str(format!("{a}{b}")))
+                    }
+                    (LiteralVal::Str(a), LiteralVal::Num(b)) => {
+                        Some(LiteralVal::Str(format!("{a}{b}")))
+                    }
+                    (LiteralVal::Num(a), LiteralVal::Str(b)) => {
+                        Some(LiteralVal::Str(format!("{a}{b}")))
+                    }
                     _ => None,
                 },
                 BinaryOperator::Subtraction => match (&left, &right) {
-                    (LiteralVal::Num(a), LiteralVal::Num(b)) => Some(LiteralVal::Num(a - b)),
+                    (LiteralVal::Num(a), LiteralVal::Num(b)) if (a - b).is_finite() => {
+                        Some(LiteralVal::Num(a - b))
+                    }
                     _ => None,
                 },
                 BinaryOperator::Multiplication => match (&left, &right) {
-                    (LiteralVal::Num(a), LiteralVal::Num(b)) => Some(LiteralVal::Num(a * b)),
+                    (LiteralVal::Num(a), LiteralVal::Num(b)) if (a * b).is_finite() => {
+                        Some(LiteralVal::Num(a * b))
+                    }
                     _ => None,
                 },
                 BinaryOperator::Division => match (&left, &right) {
-                    (LiteralVal::Num(a), LiteralVal::Num(b)) => Some(LiteralVal::Num(a / b)),
+                    (LiteralVal::Num(a), LiteralVal::Num(b))
+                        if *b != 0.0 && (a / b).is_finite() =>
+                    {
+                        Some(LiteralVal::Num(a / b))
+                    }
                     _ => None,
                 },
-                BinaryOperator::StrictEquality | BinaryOperator::Equality => {
+                BinaryOperator::StrictEquality => {
                     Some(LiteralVal::Bool(literals_equal(&left, &right)))
                 }
-                BinaryOperator::StrictInequality | BinaryOperator::Inequality => {
+                BinaryOperator::StrictInequality => {
+                    Some(LiteralVal::Bool(!literals_equal(&left, &right)))
+                }
+                BinaryOperator::Equality if same_literal_type(&left, &right) => {
+                    Some(LiteralVal::Bool(literals_equal(&left, &right)))
+                }
+                BinaryOperator::Inequality if same_literal_type(&left, &right) => {
                     Some(LiteralVal::Bool(!literals_equal(&left, &right)))
                 }
                 _ => None,
@@ -620,6 +664,16 @@ impl<'a> VisitMut<'a> for EnvFolder<'a> {
             }
         }
     }
+}
+
+fn same_literal_type(a: &LiteralVal, b: &LiteralVal) -> bool {
+    matches!(
+        (a, b),
+        (LiteralVal::Bool(_), LiteralVal::Bool(_))
+            | (LiteralVal::Num(_), LiteralVal::Num(_))
+            | (LiteralVal::Str(_), LiteralVal::Str(_))
+            | (LiteralVal::Null, LiteralVal::Null)
+    )
 }
 
 fn literals_equal(a: &LiteralVal, b: &LiteralVal) -> bool {
@@ -2822,5 +2876,53 @@ mod tests {
             None,
         );
         assert!(matches!(err, Err(ClassFileError::InvalidTarget { .. })));
+    }
+
+    #[test]
+    fn env_folding_preserves_js_logical_and_equality_semantics() {
+        let (dir, symbols) = make_temp_symbols();
+        let src = r#"
+            qx.Class.define("demo.App", {
+                members: {
+                    run: function (cond) {
+                        var a = "" || "fallback";
+                        var b = 0 || 8080;
+                        var c = true && "hello";
+                        var d = qx.core.Environment.get("qx.blankpage") || "other.html";
+                        var e = 0 == false;
+                        var f = 1 / 0;
+                        if (qx.core.Environment.get("qx.debug") && cond) {
+                            new qx.ui.core.Widget();
+                        }
+                        return [a, b, c, d, e, f];
+                    }
+                }
+            });
+        "#;
+        let mut opts = CompileOptions::default();
+        opts.environment.insert("qx.debug".to_string(), json!(false));
+        let res = compile_class(
+            src,
+            &dir.join("source/class/demo/App.js"),
+            "demo.App",
+            "demo",
+            &symbols,
+            &opts,
+            None,
+        )
+        .expect("compile");
+        let code = res.code.unwrap();
+        assert!(code.contains("var a = \"fallback\""), "got: {code}");
+        assert!(code.contains("var b = 8080"), "got: {code}");
+        assert!(code.contains("var c = \"hello\""), "got: {code}");
+        assert!(code.contains("var d = \"qx/static/blank.html\""), "got: {code}");
+        assert!(code.contains("var e = 0 == false"), "loose cross-type == must not fold to false: {code}");
+        assert!(code.contains("var f = 1 / 0"), "div-by-zero must not fold to non-finite literal: {code}");
+        let deps = res.db_class_info.depends_on.unwrap_or_default();
+        assert!(
+            !deps.contains_key("qx.ui.core.Widget"),
+            "short-circuited false && cond branch should eliminate dead dep: {deps:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
