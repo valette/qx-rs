@@ -1872,7 +1872,8 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
             return;
         }
         let body_src = "return super._createQxObjectImpl(...arguments);";
-        let ret = Parser::new(self.allocator(), body_src, SourceType::cjs()).parse();
+        let mut ret = Parser::new(self.allocator(), body_src, SourceType::cjs()).parse();
+        zero_program_spans(&mut ret.program);
         let params = ArenaBox::new_in(
             FormalParameters::new(
                 SPAN,
@@ -1927,7 +1928,8 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
         let snippet = self.allocator().alloc_str(&format!(
             "{{ let object = qx.core.MObjectId.handleObjects({class_name}, this, ...arguments); if (object !== undefined) {{ return object; }} }}"
         ));
-        let parsed = Parser::new(self.allocator(), snippet, SourceType::cjs()).parse();
+        let mut parsed = Parser::new(self.allocator(), snippet, SourceType::cjs()).parse();
+        zero_program_spans(&mut parsed.program);
         if let Some(first_stmt) = parsed.program.body.into_iter().next() {
             body.statements.insert(0, first_stmt);
         }
@@ -2441,6 +2443,18 @@ pub fn apply_indirect_load_dependencies(class_info: &mut IndexMap<String, DbClas
     }
 }
 
+struct SpanZeroer;
+
+impl<'a> VisitMut<'a> for SpanZeroer {
+    fn visit_span(&mut self, span: &mut Span) {
+        *span = SPAN;
+    }
+}
+
+fn zero_program_spans<'a>(program: &mut Program<'a>) {
+    SpanZeroer.visit_program(program);
+}
+
 fn build_wrapper_program<'a>(
     allocator: &'a Allocator,
     builder: &AstBuilder<'a>,
@@ -2522,7 +2536,8 @@ fn build_wrapper_program<'a>(
 
     // <class_name>.$$dbClassInfo = $$dbClassInfo;
     let assign_src = allocator.alloc_str(&format!("{class_name}.$$dbClassInfo = $$dbClassInfo;"));
-    let parsed_assign = Parser::new(allocator, assign_src, SourceType::cjs()).parse();
+    let mut parsed_assign = Parser::new(allocator, assign_src, SourceType::cjs()).parse();
+    zero_program_spans(&mut parsed_assign.program);
     for s in parsed_assign.program.body {
         stmts.push(s);
     }
