@@ -470,6 +470,7 @@ struct EnvFolder<'a> {
     env: &'a IndexMap<String, Value>,
     allow_runtime_mutations: bool,
     needs_qx_core_env: bool,
+    eliminated_spans: Vec<Span>,
 }
 
 impl<'a> GetAstBuilder<'a> for EnvFolder<'a> {
@@ -558,11 +559,13 @@ impl<'a> VisitMut<'a> for EnvFolder<'a> {
         if let Expression::ConditionalExpression(cond) = expr
             && let Some(test_val) = LiteralVal::from_expr(&cond.test)
         {
-            *expr = if test_val.is_truthy() {
-                cond.consequent.take_in(&self.builder)
+            if test_val.is_truthy() {
+                self.eliminated_spans.push(cond.alternate.span());
+                *expr = cond.consequent.take_in(&self.builder);
             } else {
-                cond.alternate.take_in(&self.builder)
-            };
+                self.eliminated_spans.push(cond.consequent.span());
+                *expr = cond.alternate.take_in(&self.builder);
+            }
             return;
         }
 
@@ -575,12 +578,14 @@ impl<'a> VisitMut<'a> for EnvFolder<'a> {
                     *expr = if left.is_truthy() {
                         log.right.take_in(&self.builder)
                     } else {
+                        self.eliminated_spans.push(log.right.span());
                         log.left.take_in(&self.builder)
                     };
                     return;
                 }
                 LogicalOperator::Or => {
                     *expr = if left.is_truthy() {
+                        self.eliminated_spans.push(log.right.span());
                         log.left.take_in(&self.builder)
                     } else {
                         log.right.take_in(&self.builder)
@@ -591,6 +596,7 @@ impl<'a> VisitMut<'a> for EnvFolder<'a> {
                     *expr = if matches!(left, LiteralVal::Null) {
                         log.right.take_in(&self.builder)
                     } else {
+                        self.eliminated_spans.push(log.right.span());
                         log.left.take_in(&self.builder)
                     };
                     return;
@@ -669,11 +675,16 @@ impl<'a> VisitMut<'a> for EnvFolder<'a> {
         {
             let span = if_stmt.span;
             if test_val.is_truthy() {
+                if let Some(alt) = &if_stmt.alternate {
+                    self.eliminated_spans.push(alt.span());
+                }
                 let consequent = if_stmt.consequent.take_in(&self.builder);
                 *stmt = consequent;
             } else if let Some(alt) = if_stmt.alternate.take() {
+                self.eliminated_spans.push(if_stmt.consequent.span());
                 *stmt = alt;
             } else {
+                self.eliminated_spans.push(if_stmt.consequent.span());
                 *stmt = Statement::new_empty_statement(span, &self.builder);
             }
         }
@@ -818,10 +829,12 @@ impl<'a, 'b> GetAllocator<'a> for ClassAnalyser<'a, 'b> {
 }
 
 impl<'a, 'b> ClassAnalyser<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         allocator: &'a Allocator,
         source_text: &'a str,
         program_comments: &[Comment],
+        eliminated_spans: &[Span],
         class_name: &str,
         symbols: &'b LibrarySymbolTable,
         opts: &'b CompileOptions,
@@ -833,6 +846,12 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
         let mut comments_by_attached: HashMap<u32, Vec<usize>> = HashMap::new();
         for c in program_comments {
             if c.kind == CommentKind::Line || c.position != CommentPosition::Leading {
+                continue;
+            }
+            if eliminated_spans
+                .iter()
+                .any(|dead| c.span.start >= dead.start && c.span.end <= dead.end)
+            {
                 continue;
             }
             let slice = source_text
@@ -2567,7 +2586,11 @@ pub fn compile_class(
     };
 
     let ret = Parser::new(&allocator, source_text, source_type).parse();
-    if ret.diagnostics.iter().any(|d| d.severity == oxc::diagnostics::Severity::Error) && ret.program.body.is_empty() {
+    if ret
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == oxc::diagnostics::Severity::Error)
+    {
         return Err(ClassFileError::Parse {
             path: source_path.to_path_buf(),
             message: ret
@@ -2590,9 +2613,11 @@ pub fn compile_class(
             .get("qx.environment.allowRuntimeMutations")
             == Some(&Value::Bool(true)),
         needs_qx_core_env: false,
+        eliminated_spans: Vec::new(),
     };
     folder.visit_program(&mut program);
     let needs_qx_core_env = folder.needs_qx_core_env;
+    let eliminated_spans = folder.eliminated_spans;
 
     // Pass 2: Qooxdoo metadata, rewrites, dependencies
     let comments_snapshot: Vec<Comment> = program
@@ -2623,6 +2648,7 @@ pub fn compile_class(
         &allocator,
         source_text,
         &comments_snapshot,
+        &eliminated_spans,
         class_name,
         symbols,
         opts,
@@ -3028,6 +3054,61 @@ mod tests {
             "unexpected markers: {:?}",
             res.db_class_info.markers
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fails_on_partial_ast_syntax_error_and_drops_dead_branch_jsdoc() {
+        let (dir, symbols) = make_temp_symbols();
+
+        // Syntax error after a valid top-level statement must fail even with partial AST.
+        let broken = r#"
+            var ok = 1;
+            qx.Class.define("demo.App", { members: { bad( { } } });
+        "#;
+        let err = compile_class(
+            broken,
+            &dir.join("source/class/demo/App.js"),
+            "demo.App",
+            "demo",
+            &symbols,
+            &CompileOptions::default(),
+            None,
+        );
+        assert!(matches!(err, Err(ClassFileError::Parse { .. })), "expected parse error: {err:?}");
+
+        // JSDoc directives inside eliminated dead branches must not leak into deps/assets.
+        let dead_jsdoc = r#"
+            qx.Class.define("demo.App", {
+                members: {
+                    run: function () {
+                        if (qx.core.Environment.get("qx.debug")) {
+                            /**
+                             * @require(demo.Helper)
+                             * @asset(demo/dead/*)
+                             */
+                            new qx.ui.core.Widget();
+                        }
+                    }
+                }
+            });
+        "#;
+        let mut opts = CompileOptions::default();
+        opts.environment.insert("qx.debug".to_string(), json!(false));
+        let res = compile_class(
+            dead_jsdoc,
+            &dir.join("source/class/demo/App.js"),
+            "demo.App",
+            "demo",
+            &symbols,
+            &opts,
+            None,
+        )
+        .expect("compile");
+        let deps = res.db_class_info.depends_on.unwrap_or_default();
+        assert!(!deps.contains_key("demo.Helper"), "dead JSDoc @require leaked: {deps:?}");
+        assert!(res.db_class_info.assets.is_none(), "dead JSDoc @asset leaked: {:?}", res.db_class_info.assets);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

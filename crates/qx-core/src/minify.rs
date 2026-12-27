@@ -41,7 +41,11 @@ pub fn minify_js(
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(filename).unwrap_or_else(|_| SourceType::cjs());
     let ret = Parser::new(&allocator, source, source_type).parse();
-    if ret.diagnostics.iter().any(|d| d.severity == oxc::diagnostics::Severity::Error) && ret.program.body.is_empty() {
+    if ret
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == oxc::diagnostics::Severity::Error)
+    {
         return Err(MinifyError::Parse {
             filename: filename.to_string(),
             message: ret
@@ -120,5 +124,11 @@ mod tests {
         assert!(!res.code.contains("dead"), "dead branch not eliminated: {}", res.code);
         assert!(!res.code.contains("longVariableName"), "param not mangled: {}", res.code);
         assert!(res.map.is_some());
+    }
+
+    #[test]
+    fn rejects_partial_ast_syntax_errors() {
+        let err = minify_js("var ok = 1; function broken( {", "broken.js", &MinifyOptions::default());
+        assert!(matches!(err, Err(MinifyError::Parse { .. })));
     }
 }
