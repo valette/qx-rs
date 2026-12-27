@@ -291,10 +291,10 @@ fn render_loader_with_boot_offset(
                 out.push_str(boot_part.unwrap_or(""));
             } else if key == "PreBootCode" {
                 out.push_str(pre_boot_code);
-            } else if let Some(v) = map.get(key) {
-                if let Ok(s) = serde_json::to_string_pretty(v) {
-                    out.push_str(&s);
-                }
+            } else if let Some(v) = map.get(key)
+                && let Ok(s) = serde_json::to_string_pretty(v)
+            {
+                out.push_str(&s);
             }
             cursor = start + 2 + rel_end + 1;
         }
@@ -373,12 +373,18 @@ fn render_index_html(
         .replace("${indexJsTimestamp}", index_js_timestamp)
 }
 
+struct ExternalPreloads {
+    uris_before: Vec<String>,
+    css_before: Vec<String>,
+    missing: Vec<String>,
+}
+
 fn collect_external_preloads(
     symbols: &LibrarySymbolTable,
     required_libraries: &[String],
     dep_externals: &[String],
     output_dir: &Path,
-) -> Result<(Vec<String>, Vec<String>, Vec<String>), CompilerError> {
+) -> Result<ExternalPreloads, CompilerError> {
     let mut uris_before = Vec::new();
     let mut css_before = Vec::new();
     let mut missing = Vec::new();
@@ -443,7 +449,11 @@ fn collect_external_preloads(
         add_item(ext, None)?;
     }
 
-    Ok((uris_before, css_before, missing))
+    Ok(ExternalPreloads {
+        uris_before,
+        css_before,
+        missing,
+    })
 }
 
 fn compile_wave(
@@ -939,7 +949,7 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
                 && let Some(markers) = &info.markers
             {
                 for m in markers {
-                    let line = m.pos.as_ref().map(|p| p.start.line as u32).unwrap_or(0);
+                    let line = m.pos.as_ref().map(|p| p.start.line).unwrap_or(0);
                     class_diags.push((cls.clone(), line, format_marker(cls, m)));
                 }
             }
@@ -1015,7 +1025,11 @@ pub fn compile_project(opts: &BuildOptions) -> Result<CompileSummary, CompilerEr
             serde_json::to_string_pretty(&pkg_data).unwrap_or_else(|_| "{}".to_string())
         );
 
-        let (raw_uris_before, css_before, missing_externals) = collect_external_preloads(
+        let ExternalPreloads {
+            uris_before: raw_uris_before,
+            css_before,
+            missing: missing_externals,
+        } = collect_external_preloads(
             &symbols,
             &dep_res.required_libraries,
             &dep_res.externals,

@@ -909,10 +909,10 @@ fn is_ignored_watch_path(path: &Path, project_dir: &Path) -> bool {
             return true;
         }
     }
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        if name.ends_with('~') || name.ends_with(".swp") || name.ends_with(".tmp") {
-            return true;
-        }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && (name.ends_with('~') || name.ends_with(".swp") || name.ends_with(".tmp"))
+    {
+        return true;
     }
     false
 }
@@ -1010,10 +1010,12 @@ fn is_relevant_watch_event(kind: &notify::EventKind) -> bool {
     }
 }
 
+type RebuildCallback = Box<dyn Fn(&CompileSummary)>;
+
 fn run_watch_loop(
     opts: BuildOptions,
     watch_debug: bool,
-    on_rebuild: Option<Box<dyn Fn(&CompileSummary)>>,
+    on_rebuild: Option<RebuildCallback>,
 ) -> ExitCode {
     let project_dir = opts.project_dir.clone();
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();

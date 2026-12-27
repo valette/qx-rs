@@ -481,51 +481,50 @@ impl<'a> VisitMut<'a> for EnvFolder<'a> {
             && let Expression::CallExpression(call) = expr
         {
             let name = collapse_member_expression(&call.callee);
-            if name == "qx.core.Environment.get" || name == "qx.core.Environment.select" {
-                if let Some(first_arg) = call.arguments.first().and_then(|a| a.as_expression())
-                    && let Some(LiteralVal::Str(env_key)) = LiteralVal::from_expr(first_arg)
-                {
-                    if let Some(env_val) = self.env.get(&env_key) {
-                        if name == "qx.core.Environment.get" {
-                            *expr = json_to_expression(span, env_val, &self.builder);
-                            return;
-                        } else if let Some(Argument::ObjectExpression(obj)) =
-                            call.arguments.get_mut(1)
-                        {
-                            let wanted = json_value_key(env_val);
-                            let mut found_idx: Option<usize> = None;
-                            let mut default_idx: Option<usize> = None;
-                            for (idx, prop_kind) in obj.properties.iter().enumerate() {
-                                if let ObjectPropertyKind::ObjectProperty(prop) = prop_kind {
-                                    // Match ClassFile.js: `prop.key.value === envValue.toString()`
-                                    // (also match Identifier `default` just in case)
-                                    let key_str = match &prop.key {
-                                        PropertyKey::StringLiteral(s) => s.value.as_str(),
-                                        PropertyKey::StaticIdentifier(id) => {
-                                            Some(id.name.as_str())
-                                        }
-                                        _ => None,
-                                    };
-                                    if key_str == Some(wanted.as_str()) {
-                                        found_idx = Some(idx);
-                                        break;
-                                    } else if key_str == Some("default") {
-                                        default_idx = Some(idx);
+            if (name == "qx.core.Environment.get" || name == "qx.core.Environment.select")
+                && let Some(first_arg) = call.arguments.first().and_then(|a| a.as_expression())
+                && let Some(LiteralVal::Str(env_key)) = LiteralVal::from_expr(first_arg)
+            {
+                if let Some(env_val) = self.env.get(&env_key) {
+                    if name == "qx.core.Environment.get" {
+                        *expr = json_to_expression(span, env_val, &self.builder);
+                        return;
+                    } else if let Some(Argument::ObjectExpression(obj)) =
+                        call.arguments.get_mut(1)
+                    {
+                        let wanted = json_value_key(env_val);
+                        let mut found_idx: Option<usize> = None;
+                        let mut default_idx: Option<usize> = None;
+                        for (idx, prop_kind) in obj.properties.iter().enumerate() {
+                            if let ObjectPropertyKind::ObjectProperty(prop) = prop_kind {
+                                // Match ClassFile.js: `prop.key.value === envValue.toString()`
+                                // (also match Identifier `default` just in case)
+                                let key_str = match &prop.key {
+                                    PropertyKey::StringLiteral(s) => s.value.as_str(),
+                                    PropertyKey::StaticIdentifier(id) => {
+                                        Some(id.name.as_str())
                                     }
-                                }
-                            }
-                            if let Some(idx) = found_idx.or(default_idx) {
-                                let prop_kind = obj.properties.remove(idx);
-                                if let ObjectPropertyKind::ObjectProperty(prop) = prop_kind {
-                                    let replacement = prop.unbox().value;
-                                    *expr = replacement;
-                                    return;
+                                    _ => None,
+                                };
+                                if key_str == Some(wanted.as_str()) {
+                                    found_idx = Some(idx);
+                                    break;
+                                } else if key_str == Some("default") {
+                                    default_idx = Some(idx);
                                 }
                             }
                         }
+                        if let Some(idx) = found_idx.or(default_idx) {
+                            let prop_kind = obj.properties.remove(idx);
+                            if let ObjectPropertyKind::ObjectProperty(prop) = prop_kind {
+                                let replacement = prop.unbox().value;
+                                *expr = replacement;
+                                return;
+                            }
+                        }
                     }
-                    self.needs_qx_core_env = true;
                 }
+                self.needs_qx_core_env = true;
             }
         }
 
@@ -1243,9 +1242,7 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
     }
 
     fn encode_private(&mut self, name: &str, is_identifier: bool, span: Span) -> Option<String> {
-        let Some(prefix) = self.mangle_prefix else {
-            return None;
-        };
+        let prefix = self.mangle_prefix?;
         if self.opts.mangle_privates == PrivateMangling::Off || !is_valid_private_name(name) {
             return None;
         }
@@ -2832,7 +2829,7 @@ mod tests {
         fs::write(dir.join("source/class/qx/ui/core/Widget.js"), "").unwrap();
         let mut lib = Library::load_manifest(&dir).unwrap();
         lib.scan_for_classes().unwrap();
-        let table = LibrarySymbolTable::from_library_dirs(&[dir.clone()]).unwrap();
+        let table = LibrarySymbolTable::from_library_dirs(std::slice::from_ref(&dir)).unwrap();
         (dir, table)
     }
 

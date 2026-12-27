@@ -756,9 +756,15 @@ fn extract_class_ref_list(expr: &Expression<'_>) -> Vec<Value> {
     }
 }
 
+struct ClassParents {
+    supers: Vec<String>,
+    mixins: Vec<String>,
+    interfaces: Vec<String>,
+}
+
 fn apply_inheritance_pass(all_meta: &mut IndexMap<String, Value>) {
     // Build quick lookup tables for superClass(es), mixins, interfaces, member names
-    let mut parents: IndexMap<String, (Vec<String>, Vec<String>, Vec<String>)> = IndexMap::new();
+    let mut parents: IndexMap<String, ClassParents> = IndexMap::new();
     let mut member_sets: IndexMap<String, HashSet<String>> = IndexMap::new();
     let mut descendants: IndexMap<String, Vec<String>> = IndexMap::new();
     let mut implementations: IndexMap<String, Vec<String>> = IndexMap::new();
@@ -813,7 +819,14 @@ fn apply_inheritance_pass(all_meta: &mut IndexMap<String, Value>) {
             .map(|o| o.keys().cloned().collect())
             .unwrap_or_default();
         member_sets.insert(cls.clone(), mset);
-        parents.insert(cls.clone(), (sups, mixins, ifaces));
+        parents.insert(
+            cls.clone(),
+            ClassParents {
+                supers: sups,
+                mixins,
+                interfaces: ifaces,
+            },
+        );
     }
 
     for (cls, val) in all_meta.iter_mut() {
@@ -844,7 +857,7 @@ fn apply_inheritance_pass(all_meta: &mut IndexMap<String, Value>) {
 
                     let mut queue: Vec<String> = parents
                         .get(cls)
-                        .map(|p| p.0.clone())
+                        .map(|p| p.supers.clone())
                         .unwrap_or_default();
                     let mut qi = 0usize;
                     while qi < queue.len() {
@@ -864,20 +877,20 @@ fn apply_inheritance_pass(all_meta: &mut IndexMap<String, Value>) {
                                 appears_in.push(sup_name.clone());
                             }
                         }
-                        if let Some((next_sups, mixins, ifaces)) = parents.get(&sup_name) {
-                            for extra in mixins.iter().chain(ifaces.iter()) {
+                        if let Some(p) = parents.get(&sup_name) {
+                            for extra in p.mixins.iter().chain(p.interfaces.iter()) {
                                 if member_sets.get(extra).is_some_and(|s| s.contains(mname))
                                     && !appears_in.contains(extra)
                                 {
                                     appears_in.push(extra.clone());
                                 }
                             }
-                            queue.extend(next_sups.iter().cloned());
+                            queue.extend(p.supers.iter().cloned());
                         }
                     }
 
-                    if let Some((_, mixins, ifaces)) = parents.get(cls) {
-                        for extra in mixins.iter().chain(ifaces.iter()) {
+                    if let Some(p) = parents.get(cls) {
+                        for extra in p.mixins.iter().chain(p.interfaces.iter()) {
                             if member_sets.get(extra).is_some_and(|s| s.contains(mname))
                                 && !appears_in.contains(extra)
                             {
@@ -1143,7 +1156,7 @@ qx.Class.define("demo.Sample", {
         )
         .unwrap();
 
-        let syms1 = LibrarySymbolTable::from_library_dirs(&[dir.clone()]).unwrap();
+        let syms1 = LibrarySymbolTable::from_library_dirs(std::slice::from_ref(&dir)).unwrap();
         build_meta_database(&dir, &syms1).expect("first meta build");
 
         // Add Child and multi-extending interface without touching Parent/IBaseA/IBaseB.
@@ -1158,7 +1171,7 @@ qx.Class.define("demo.Sample", {
         )
         .unwrap();
 
-        let syms2 = LibrarySymbolTable::from_library_dirs(&[dir.clone()]).unwrap();
+        let syms2 = LibrarySymbolTable::from_library_dirs(std::slice::from_ref(&dir)).unwrap();
         build_meta_database(&dir, &syms2).expect("second meta build");
 
         let parent_disk: Value = serde_json::from_str(

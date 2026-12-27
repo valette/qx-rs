@@ -376,15 +376,17 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
         }
     }
 
-    let mut options = BundlerOptions::default();
-    options.cwd = Some(project_dir.clone());
-    options.input = Some(vec![InputItem {
-        name: Some("commonjs-browserify".to_string()),
-        import: normalize_bundle_path(&entry_path),
-    }]);
-    options.file = Some(normalize_bundle_path(&req.output_path));
-    options.format = Some(OutputFormat::Iife);
-    options.platform = Some(Platform::Browser);
+    let mut options = BundlerOptions {
+        cwd: Some(project_dir.clone()),
+        input: Some(vec![InputItem {
+            name: Some("commonjs-browserify".to_string()),
+            import: normalize_bundle_path(&entry_path),
+        }]),
+        file: Some(normalize_bundle_path(&req.output_path)),
+        format: Some(OutputFormat::Iife),
+        platform: Some(Platform::Browser),
+        ..BundlerOptions::default()
+    };
     if let Some(ref target) = req.js_target {
         let trimmed = target.trim();
         if !trimmed.is_empty() {

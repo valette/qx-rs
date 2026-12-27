@@ -301,7 +301,7 @@ mod tests {
         )
         .unwrap();
 
-        let symbols = LibrarySymbolTable::from_library_dirs(&[dir.clone()]).unwrap();
+        let symbols = LibrarySymbolTable::from_library_dirs(std::slice::from_ref(&dir)).unwrap();
         let libs = vec!["demo".to_string()];
         let req = vec!["Inter's".to_string()];
 
