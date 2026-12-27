@@ -1,13 +1,28 @@
 use indexmap::IndexMap;
 use rolldown::{
-    Bundler, BundlerOptions, BundlerTransformOptions, InputItem, IsExternal, OutputFormat,
-    Platform, ResolveOptions,
+    AddonOutputOption, Bundler, BundlerOptions, BundlerTransformOptions, InputItem, IsExternal,
+    OutputFormat, Platform, ResolveOptions,
 };
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, BundleError> {
+    static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    let res = RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))
+    });
+    match res {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(BundleError::Rolldown(msg.clone())),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum BundleError {
@@ -78,18 +93,22 @@ const UNSUPPORTED_NODE_BUILTINS: &[&str] = &[
     "worker_threads",
     "async_hooks",
     "node:fs",
-    "node:path",
-    "node:crypto",
-    "node:util",
-    "node:events",
-    "node:buffer",
-    "node:process",
-    "node:stream",
+    "node:fs/promises",
     "node:child_process",
-    "node:os",
-    "node:http",
-    "node:https",
-    "node:url",
+    "node:cluster",
+    "node:dgram",
+    "node:dns",
+    "node:http2",
+    "node:inspector",
+    "node:module",
+    "node:net",
+    "node:perf_hooks",
+    "node:readline",
+    "node:repl",
+    "node:tls",
+    "node:v8",
+    "node:worker_threads",
+    "node:async_hooks",
 ];
 
 /// Convert a filesystem path to a Rolldown-friendly string, stripping Windows
@@ -130,12 +149,35 @@ fn collect_builtin_aliases(project_dir: &Path) -> IndexMap<String, PathBuf> {
     map
 }
 
+fn exports_matches_subpath(exports: &serde_json::Value, subpath: &str) -> bool {
+    let wanted = format!("./{subpath}");
+    let Some(map) = exports.as_object() else {
+        return false;
+    };
+    if map.contains_key(&wanted) {
+        return true;
+    }
+    for key in map.keys() {
+        if let Some((prefix, suffix)) = key.split_once('*')
+            && wanted.starts_with(prefix)
+            && wanted.ends_with(suffix)
+            && wanted.len() >= prefix.len() + suffix.len()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_module_spec(
     project_dir: &Path,
     spec: &str,
     aliases: &IndexMap<String, PathBuf>,
 ) -> Option<String> {
-    if let Some(p) = aliases.get(spec) {
+    if let Some(p) = aliases
+        .get(spec)
+        .or_else(|| spec.strip_prefix("node:").and_then(|s| aliases.get(s)))
+    {
         return Some(normalize_bundle_path(p));
     }
     if UNSUPPORTED_NODE_BUILTINS.contains(&spec) || spec.starts_with("node:") {
@@ -162,45 +204,49 @@ fn resolve_module_spec(
         return None;
     }
 
-    // Check direct file / directory / package inside node_modules
-    let nm = project_dir.join("node_modules");
-    let direct = nm.join(spec);
-    if direct.is_file() {
-        return Some(spec.to_string());
-    }
-    for ext in [".js", ".cjs", ".mjs", ".json"] {
-        if nm.join(format!("{spec}{ext}")).is_file() {
+    // Walk ancestor node_modules directories (supports npm workspaces / hoisted deps)
+    for ancestor in project_dir.ancestors() {
+        let nm = ancestor.join("node_modules");
+        if !nm.is_dir() {
+            continue;
+        }
+        let direct = nm.join(spec);
+        if direct.is_file() {
             return Some(spec.to_string());
         }
-    }
-    if direct.is_dir() && (direct.join("package.json").is_file() || direct.join("index.js").is_file()) {
-        return Some(spec.to_string());
-    }
+        for ext in [".js", ".cjs", ".mjs", ".json"] {
+            if nm.join(format!("{spec}{ext}")).is_file() {
+                return Some(spec.to_string());
+            }
+        }
+        if direct.is_dir()
+            && (direct.join("package.json").is_file() || direct.join("index.js").is_file())
+        {
+            return Some(spec.to_string());
+        }
 
-    // Scoped or subpath inside node_modules
-    if let Some((pkg_dir, subpath)) = split_package_and_subpath(spec) {
-        let pkg_root = nm.join(pkg_dir);
-        if pkg_root.is_dir() {
-            if subpath.is_empty() {
-                return Some(spec.to_string());
-            }
-            let sub = pkg_root.join(subpath);
-            if sub.is_file() || sub.is_dir() {
-                return Some(spec.to_string());
-            }
-            for ext in [".js", ".cjs", ".mjs", ".json"] {
-                if pkg_root.join(format!("{subpath}{ext}")).is_file() {
+        // Scoped or subpath inside node_modules
+        if let Some((pkg_dir, subpath)) = split_package_and_subpath(spec) {
+            let pkg_root = nm.join(pkg_dir);
+            if pkg_root.is_dir() {
+                if subpath.is_empty() {
                     return Some(spec.to_string());
                 }
-            }
-            // Package `exports` field may map subpaths (e.g. `foo/bar`).
-            if pkg_root.join("package.json").is_file() {
-                if let Ok(pkg_txt) = fs::read_to_string(pkg_root.join("package.json"))
+                let sub = pkg_root.join(subpath);
+                if sub.is_file() || sub.is_dir() {
+                    return Some(spec.to_string());
+                }
+                for ext in [".js", ".cjs", ".mjs", ".json"] {
+                    if pkg_root.join(format!("{subpath}{ext}")).is_file() {
+                        return Some(spec.to_string());
+                    }
+                }
+                // Package `exports` field may map exact or wildcard subpaths (e.g. `./*`).
+                if pkg_root.join("package.json").is_file()
+                    && let Ok(pkg_txt) = fs::read_to_string(pkg_root.join("package.json"))
                     && let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&pkg_txt)
-                    && pkg_json
-                        .get("exports")
-                        .and_then(|e| e.as_object())
-                        .is_some_and(|exp| exp.contains_key(&format!("./{subpath}")))
+                    && let Some(exports) = pkg_json.get("exports")
+                    && exports_matches_subpath(exports, subpath)
                 {
                     return Some(spec.to_string());
                 }
@@ -298,7 +344,7 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
             "  if (typeof process === \"undefined\") process = require({p});"
         ));
         globals_lines.push(
-            "  if (process && typeof process.emitWarning !== \"function\") process.emitWarning = function (msg) { if (typeof console !== \"undefined\" && console.warn) console.warn(msg); };"
+            "  try { if (process && typeof process.emitWarning !== \"function\") process.emitWarning = function (msg) { if (typeof console !== \"undefined\" && console.warn) console.warn(msg); }; } catch (_) {}"
                 .to_string(),
         );
     }
@@ -365,12 +411,22 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
         ))
         .collect(),
     );
-    options.external = Some(IsExternal::from(
-        UNSUPPORTED_NODE_BUILTINS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect::<Vec<_>>(),
-    ));
+    let mut external_builtins: Vec<String> = UNSUPPORTED_NODE_BUILTINS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for &(name, _) in NODE_BUILTINS {
+        if !aliases.contains_key(name) {
+            external_builtins.push(format!("node:{name}"));
+        }
+    }
+    options.external = Some(IsExternal::from(external_builtins));
+    if aliases.contains_key("process") {
+        options.intro = Some(AddonOutputOption::String(Some(
+            "var process = typeof globalThis !== \"undefined\" ? globalThis.process : undefined;"
+                .to_string(),
+        )));
+    }
     options.resolve = Some(ResolveOptions {
         alias: Some(resolve_aliases),
         modules: Some(vec![
@@ -384,10 +440,7 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
         ..ResolveOptions::default()
     });
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .build()
-        .map_err(|e| BundleError::Rolldown(format!("tokio runtime: {e}")))?;
+    let rt = shared_tokio_runtime()?;
 
     rt.block_on(async {
         let mut bundler = Bundler::new(options)
@@ -398,16 +451,6 @@ pub fn bundle_commonjs(req: &BundleRequest) -> Result<BundleResult, BundleError>
             .map_err(|e| BundleError::Rolldown(format!("{e:?}")))?;
         Ok::<(), BundleError>(())
     })?;
-
-    if aliases.contains_key("process") {
-        let code = fs::read_to_string(&req.output_path)?;
-        if let Some(rest) = code.strip_prefix("(function() {") {
-            let patched = format!(
-                "(function() {{\n\tvar process = typeof globalThis !== \"undefined\" ? globalThis.process : undefined;{rest}"
-            );
-            fs::write(&req.output_path, patched)?;
-        }
-    }
 
     let bytes_written = fs::metadata(&req.output_path)?.len() as usize;
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -489,8 +532,8 @@ mod tests {
 
         let code = fs::read_to_string(&out).expect("read output");
         assert!(
-            code.contains("var process = typeof globalThis !== \"undefined\" ? globalThis.process : undefined;"),
-            "expected IIFE-scoped process declaration in bundle output"
+            code.contains("var process = typeof globalThis !== \"undefined\" ? globalThis.process :"),
+            "expected IIFE-scoped process declaration in bundle output, got:\n{code}"
         );
         assert!(
             !code.contains("g.process = require("),
@@ -509,5 +552,40 @@ mod tests {
         );
         let unix = Path::new("/home/user/project/index.js");
         assert_eq!(normalize_bundle_path(unix), "/home/user/project/index.js");
+    }
+
+    #[test]
+    fn resolves_node_prefixed_builtins_and_wildcard_exports() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("qx_rs_bundle_node_prefix_{nanos}"));
+        let path_dir = dir.join("node_modules/path-browserify");
+        let pkg_dir = dir.join("node_modules/my-pkg");
+        fs::create_dir_all(&path_dir).unwrap();
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(path_dir.join("index.js"), "module.exports = { sep: '/' };\n").unwrap();
+        fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"my-pkg","exports":{"./*":"./*"}}"#,
+        )
+        .unwrap();
+
+        let aliases = collect_builtin_aliases(&dir);
+        assert!(
+            resolve_module_spec(&dir, "node:path", &aliases).is_some(),
+            "node:path should resolve when path polyfill is available"
+        );
+        assert!(
+            resolve_module_spec(&dir, "node:fs", &aliases).is_none(),
+            "node:fs must remain unsupported"
+        );
+        assert_eq!(
+            resolve_module_spec(&dir, "my-pkg/sub/file.js", &aliases).as_deref(),
+            Some("my-pkg/sub/file.js")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
