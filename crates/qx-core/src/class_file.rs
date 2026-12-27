@@ -2,6 +2,7 @@ use crate::db::{DbClassInfo, DependencyInfo, EnvironmentInfo, EnvironmentRequire
 use crate::diagnostics::is_known_global;
 use crate::jsdoc::{parse_jsdoc_directives, JsDocDirectives};
 use crate::library::{LibrarySymbolTable, SymbolType};
+use crate::util::LineIndex;
 use indexmap::IndexMap;
 use oxc::allocator::{Allocator, ArenaBox, ArenaVec, GetAllocator, TakeIn};
 use oxc::ast::ast::*;
@@ -215,42 +216,22 @@ fn is_valid_private_name(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
-struct LineIndex {
-    line_starts: Vec<u32>,
+fn to_line_col(index: &LineIndex, offset: u32) -> LineCol {
+    let (line, col) = index.line_col(offset);
+    LineCol {
+        line,
+        column: Some(col),
+    }
 }
 
-impl LineIndex {
-    fn new(source: &str) -> Self {
-        let mut line_starts = vec![0u32];
-        for (idx, b) in source.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push((idx + 1) as u32);
-            }
-        }
-        Self { line_starts }
-    }
-
-    fn line_col(&self, offset: u32) -> LineCol {
-        let line_idx = match self.line_starts.binary_search(&offset) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
-        let col = offset.saturating_sub(self.line_starts[line_idx]);
-        LineCol {
-            line: (line_idx + 1) as u32,
-            column: Some(col),
-        }
-    }
-
-    fn marker_pos(&self, span: Span) -> MarkerPos {
-        MarkerPos {
-            start: self.line_col(span.start),
-            end: if span.end > span.start {
-                Some(self.line_col(span.end))
-            } else {
-                None
-            },
-        }
+fn to_marker_pos(index: &LineIndex, span: Span) -> MarkerPos {
+    MarkerPos {
+        start: to_line_col(index, span.start),
+        end: if span.end > span.start {
+            Some(to_line_col(index, span.end))
+        } else {
+            None
+        },
     }
 }
 
@@ -1228,7 +1209,7 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
     }
 
     fn add_commonjs_module(&mut self, module_name: &str, span: Span) {
-        let line = self.line_index.line_col(span.start).line;
+        let (line, _) = self.line_index.line_col(span.start);
         let loc = format!("{}:{line}", self.class_name);
         let list = self
             .commonjs_modules
@@ -1247,7 +1228,7 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
         } else {
             key.push('#');
             if let Some(sp) = span {
-                key.push_str(&self.line_index.line_col(sp.start).line.to_string());
+                key.push_str(&self.line_index.line_col(sp.start).0.to_string());
             }
             full_id
         };
@@ -1256,7 +1237,7 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
         }
         self.markers.push(Marker {
             msg_id: actual_id,
-            pos: span.map(|sp| self.line_index.marker_pos(sp)),
+            pos: span.map(|sp| to_marker_pos(&self.line_index, sp)),
             args: if args.is_empty() { None } else { Some(args) },
         });
     }
@@ -2110,7 +2091,7 @@ impl<'a, 'b> ClassAnalyser<'a, 'b> {
                     _ => None,
                 })
         };
-        let line_no = self.line_index.line_col(call.span.start).line;
+        let (line_no, _) = self.line_index.line_col(call.span.start);
         match name {
             "this.tr" | "this.marktr" | "qx.locale.Manager.tr" | "qx.locale.Manager.marktr" => {
                 if let Some(a0) = get_str_arg(0) {
@@ -2365,7 +2346,7 @@ impl<'a, 'b> VisitMut<'a> for ClassAnalyser<'a, 'b> {
             }
             walk_mut::walk_new_expression(self, new_expr);
             if self.opts.add_created_at {
-                let lc = self.line_index.line_col(new_span.start);
+                let (line, col) = self.line_index.line_col(new_span.start);
                 let inner = expr.take_in(&self.builder);
                 let file_str = format!("{}.js", self.class_name.replace('.', "/"));
                 let mut args = ArenaVec::new_in(&self.builder);
@@ -2378,14 +2359,14 @@ impl<'a, 'b> VisitMut<'a> for ClassAnalyser<'a, 'b> {
                 )));
                 args.push(Argument::from(Expression::new_numeric_literal(
                     SPAN,
-                    f64::from(lc.line),
+                    f64::from(line),
                     None,
                     NumberBase::Decimal,
                     &self.builder,
                 )));
                 args.push(Argument::from(Expression::new_numeric_literal(
                     SPAN,
-                    f64::from(lc.column.unwrap_or(0)),
+                    f64::from(col),
                     None,
                     NumberBase::Decimal,
                     &self.builder,

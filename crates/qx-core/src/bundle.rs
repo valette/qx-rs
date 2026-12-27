@@ -1,3 +1,4 @@
+use crate::util::find_node_module_file;
 use indexmap::IndexMap;
 use rolldown::{
     AddonOutputOption, Bundler, BundlerOptions, BundlerTransformOptions, InputItem, IsExternal,
@@ -121,19 +122,9 @@ fn normalize_bundle_path(p: &Path) -> String {
 }
 
 fn find_polyfill(project_dir: &Path, rel: &str) -> Option<PathBuf> {
-    let candidates = [
-        project_dir.join("node_modules").join(rel),
-        project_dir
-            .join("node_modules/@qooxdoo/framework/node_modules")
-            .join(rel),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            let abs = fs::canonicalize(&c).unwrap_or(c);
-            return Some(PathBuf::from(normalize_bundle_path(&abs)));
-        }
-    }
-    None
+    let c = find_node_module_file(project_dir, rel)?;
+    let abs = fs::canonicalize(&c).unwrap_or(c);
+    Some(PathBuf::from(normalize_bundle_path(&abs)))
 }
 
 fn collect_builtin_aliases(project_dir: &Path) -> IndexMap<String, PathBuf> {

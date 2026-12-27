@@ -14,6 +14,7 @@ use crate::i18n::{load_cldr_locale, load_required_translations, load_translation
 use crate::library::{LibraryError, LibrarySymbolTable};
 use crate::minify::{minify_js, MinifyError, MinifyOptions};
 use crate::resources::{build_font_bootstrap, sync_and_collect_resources};
+use crate::util::find_node_module_file;
 use indexmap::IndexMap;
 use oxc_sourcemap::{ConcatSourceMapBuilder, SourceMap};
 use rayon::prelude::*;
@@ -236,25 +237,15 @@ fn postprocess_source_map(
     serde_json::to_string(&val).unwrap_or_else(|_| raw_map.to_string())
 }
 
-fn find_npm_file(project_dir: &Path, rel: &str) -> Option<PathBuf> {
-    let candidates = [
-        project_dir.join("node_modules").join(rel),
-        project_dir
-            .join("node_modules/@qooxdoo/framework/node_modules")
-            .join(rel),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
-}
-
 fn load_polyfill(project_dir: &Path) -> String {
     let mut out = String::new();
-    if let Some(core_js) = find_npm_file(project_dir, "core-js-bundle/minified.js")
+    if let Some(core_js) = find_node_module_file(project_dir, "core-js-bundle/minified.js")
         && let Ok(s) = fs::read_to_string(core_js)
     {
         out.push_str(&s);
         out.push('\n');
     }
-    if let Some(regen) = find_npm_file(project_dir, "regenerator-runtime/runtime.js")
+    if let Some(regen) = find_node_module_file(project_dir, "regenerator-runtime/runtime.js")
         && let Ok(s) = fs::read_to_string(regen)
     {
         out.push_str(&s);

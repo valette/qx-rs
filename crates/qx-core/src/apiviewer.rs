@@ -1,6 +1,7 @@
 use crate::compiler::CompilerError;
 use crate::library::LibrarySymbolTable;
 use crate::meta::{build_meta_database, extract_file_description};
+use crate::util::glob_match;
 use indexmap::IndexMap;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -33,10 +34,9 @@ const INDEX_TYPES: &[&str] = &[
 fn expand_prefix_patterns(patterns: &[String], all_classes: &[String]) -> HashSet<String> {
     let mut out = HashSet::new();
     for pat in patterns {
-        if let Some(pos) = pat.find('*') {
-            let prefix = &pat[..pos];
+        if pat.contains('*') {
             for cls in all_classes {
-                if cls.starts_with(prefix) {
+                if glob_match(pat, cls) {
                     out.insert(cls.clone());
                 }
             }

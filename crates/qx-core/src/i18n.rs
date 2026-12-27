@@ -1,5 +1,6 @@
 use crate::db::DbClassInfo;
 use crate::library::LibrarySymbolTable;
+use crate::util::find_node_module_dir;
 use indexmap::IndexMap;
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -487,20 +488,11 @@ pub fn update_po_files(
 
 fn find_cldr_xml(project_dir: &Path, locale: &str) -> Option<PathBuf> {
     let wanted = format!("{}.xml", locale.to_lowercase());
-    let dirs = [
-        project_dir.join("node_modules/cldr/3rdparty/cldr/common/main"),
-        project_dir.join("node_modules/@qooxdoo/framework/node_modules/cldr/3rdparty/cldr/common/main"),
-    ];
-    for dir in dirs {
-        if !dir.is_dir() {
-            continue;
-        }
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                if e.file_name().to_string_lossy().to_lowercase() == wanted {
-                    return Some(e.path());
-                }
-            }
+    let dir = find_node_module_dir(project_dir, "cldr/3rdparty/cldr/common/main")?;
+    let entries = fs::read_dir(&dir).ok()?;
+    for e in entries.flatten() {
+        if e.file_name().to_string_lossy().to_lowercase() == wanted {
+            return Some(e.path());
         }
     }
     None

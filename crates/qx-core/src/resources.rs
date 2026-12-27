@@ -1,4 +1,5 @@
 use crate::library::LibrarySymbolTable;
+use crate::util::glob_match;
 use indexmap::IndexMap;
 use rayon::prelude::*;
 use serde_json::{json, Value};
@@ -17,38 +18,7 @@ pub struct AssetEntry {
 }
 
 fn asset_matches_pattern(pattern: &str, rel_path: &str) -> bool {
-    if !pattern.contains('*') {
-        return rel_path == pattern;
-    }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    let mut rest = rel_path;
-    if let Some(&first) = parts.first() {
-        if !first.is_empty() {
-            let Some(after) = rest.strip_prefix(first) else {
-                return false;
-            };
-            rest = after;
-        }
-    }
-    if parts.len() > 1 {
-        let last = parts[parts.len() - 1];
-        if !last.is_empty() {
-            let Some(before) = rest.strip_suffix(last) else {
-                return false;
-            };
-            rest = before;
-        }
-        for mid in &parts[1..parts.len() - 1] {
-            if mid.is_empty() {
-                continue;
-            }
-            let Some(pos) = rest.find(mid) else {
-                return false;
-            };
-            rest = &rest[pos + mid.len()..];
-        }
-    }
-    true
+    glob_match(pattern, rel_path)
 }
 
 fn is_web_font_path(path: &str) -> bool {

@@ -13,6 +13,7 @@ pub mod manifest;
 pub mod meta;
 pub mod minify;
 pub mod resources;
+pub mod util;
 
 #[cfg(test)]
 mod tests {

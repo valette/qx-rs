@@ -1,5 +1,6 @@
 use crate::compiler::CompilerError;
 use crate::library::LibrarySymbolTable;
+use crate::util::{strip_leading_star, strip_outer_parens, LineIndex};
 use indexmap::IndexMap;
 use oxc::allocator::Allocator;
 use oxc::ast::ast::*;
@@ -20,42 +21,20 @@ pub struct MetaDatabaseSummary {
     pub elapsed_ms: f64,
 }
 
-struct LineIndex {
-    line_starts: Vec<usize>,
+fn meta_pos(index: &LineIndex, offset: u32) -> Value {
+    let (line, col) = index.line_col(offset);
+    json!({
+        "line": line,
+        "column": col,
+        "index": offset as usize
+    })
 }
 
-impl LineIndex {
-    fn new(src: &str) -> Self {
-        let mut line_starts = vec![0];
-        for (i, b) in src.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(i + 1);
-            }
-        }
-        Self { line_starts }
-    }
-
-    /// Returns 1-based line, 0-based column, and byte index.
-    fn pos(&self, offset: u32) -> Value {
-        let idx = offset as usize;
-        let line_idx = match self.line_starts.binary_search(&idx) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
-        let col = idx.saturating_sub(self.line_starts[line_idx]);
-        json!({
-            "line": line_idx + 1,
-            "column": col,
-            "index": idx
-        })
-    }
-
-    fn location(&self, span: Span) -> Value {
-        json!({
-            "start": self.pos(span.start),
-            "end": self.pos(span.end)
-        })
-    }
+fn meta_location(index: &LineIndex, span: Span) -> Value {
+    json!({
+        "start": meta_pos(index, span.start),
+        "end": meta_pos(index, span.end)
+    })
 }
 
 fn system_time_ms(t: SystemTime) -> u128 {
@@ -105,20 +84,6 @@ fn relative_path_posix(from_dir: &Path, to_file: &Path) -> String {
         parts.push(c.as_os_str().to_string_lossy().to_string());
     }
     parts.join("/")
-}
-
-fn strip_leading_star(line: &str) -> &str {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    trimmed.strip_prefix('*').unwrap_or(line)
-}
-
-fn strip_outer_parens(s: &str) -> &str {
-    let t = s.trim();
-    if let Some(inner) = t.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-        inner.trim()
-    } else {
-        t
-    }
 }
 
 fn extract_leading_brace_type(s: &str) -> (Option<String>, &str) {
@@ -584,7 +549,7 @@ fn extract_class_meta(
         json!(relative_path_posix(meta_dir, src_path)),
     );
     meta.insert("type".to_string(), json!(kind));
-    meta.insert("location".to_string(), lines.location(call.span));
+    meta.insert("location".to_string(), meta_location(&lines, call.span));
     meta.insert("className".to_string(), json!(class_name));
     if let Some(doc) = class_jsdoc {
         meta.insert("jsdoc".to_string(), doc);
@@ -655,7 +620,7 @@ fn extract_class_meta(
                     let fm = extract_function_meta(
                         func,
                         doc.as_ref(),
-                        lines.location(prop.span),
+                        meta_location(&lines, prop.span),
                         None,
                         false,
                     );
@@ -678,7 +643,7 @@ fn extract_class_meta(
                         };
                         let doc = find_leading_jsdoc(comments, &source, mp.span.start);
                         let access = access_for_name(&name);
-                        let loc = lines.location(mp.span);
+                        let loc = meta_location(&lines, mp.span);
                         let val = if let Expression::FunctionExpression(func) = &mp.value {
                             extract_function_meta(
                                 func,
@@ -714,7 +679,7 @@ fn extract_class_meta(
                         let doc = find_leading_jsdoc(comments, &source, pp.span.start);
                         let mut pobj = Map::new();
                         pobj.insert("jsdoc".to_string(), doc.unwrap_or(Value::Null));
-                        pobj.insert("location".to_string(), lines.location(pp.span));
+                        pobj.insert("location".to_string(), meta_location(&lines, pp.span));
                         let mut json_cfg = Map::new();
                         if let Expression::ObjectExpression(pdef) = &pp.value {
                             for field in &pdef.properties {
@@ -759,7 +724,7 @@ fn extract_class_meta(
                                 "name": name,
                                 "type": ev_type,
                                 "jsdoc": doc.unwrap_or(Value::Null),
-                                "location": lines.location(ep.span),
+                                "location": meta_location(&lines, ep.span),
                             }),
                         );
                     }

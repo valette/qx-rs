@@ -1,3 +1,5 @@
+use crate::util::{strip_leading_star, strip_outer_parens};
+
 /// Directives extracted from Qooxdoo JSDoc comments (`/** ... */`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JsDocDirectives {
@@ -99,11 +101,6 @@ pub fn parse_jsdoc_directives(comment_body: &str) -> JsDocDirectives {
     out
 }
 
-fn strip_leading_star(line: &str) -> &str {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    trimmed.strip_prefix('*').unwrap_or(line)
-}
-
 fn strip_trailing_line_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     for i in 1..bytes.len().saturating_sub(1) {
@@ -127,15 +124,6 @@ fn parse_command_line(line: &str) -> Option<(&str, &str)> {
     let name = &trimmed[..name_len + 1];
     let body = &rest[name_len..];
     Some((name, body))
-}
-
-fn strip_outer_parens(s: &str) -> &str {
-    let trimmed = s.trim();
-    if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-        inner
-    } else {
-        trimmed
-    }
 }
 
 #[cfg(test)]
