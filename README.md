@@ -1,6 +1,6 @@
 # qx-rs
 
-A fast, standalone **Rust compiler** for Qooxdoo 7.9.4 projects (`compile`, `deploy`, `serve`, and `meta`).
+A fast, standalone **Rust compiler** for Qooxdoo 7 & 8 projects (`compile`, `deploy`, `serve`, and `meta`).
 
 `qx-rs` focuses strictly on compilation, bundling, minification, API metadata generation, dev serving, and deployment — eliminating Node.js/Babel/Terser/Browserify overhead during builds. For non-compiler commands (`qx pkg`, `qx test`, `qx lint`, `qx migrate`, `qx create`), continue using the standard `qx` CLI.
 
@@ -71,26 +71,26 @@ qx-rs meta
 
 ---
 
-## Measured Benchmarks (`qx` 7.9.4 vs `qx-rs`)
+## Measured Benchmarks (`qx` vs `qx-rs`)
 
 Measured via `bench/bench.py` (clean builds, `--clean` on every target):
 
 | Project | Step | `qx` (s) | `qx-rs` (s) | Speedup |
 | :--- | :--- | ---: | ---: | ---: |
-| `qxl.widgetbrowser` | `source` | 35.20 | **0.20** | **179.4x** |
-| `qxl.widgetbrowser` | `build` | 45.61 | **0.51** | **89.6x** |
-| `qxl.widgetbrowser` | `deploy` | 58.15 | **0.68** | **85.0x** |
-| `qxl.playground` | `source` | 63.96 | **0.25** | **251.6x** |
-| `qxl.playground` | `build` | 96.17 | **0.88** | **109.5x** |
-| `qxl.playground` | `deploy` | 98.10 | **0.85** | **115.9x** |
-| `qxl.mobileshowcase` | `source` | 40.21 | **0.12** | **328.6x** |
-| `qxl.mobileshowcase` | `build` | 50.48 | **0.38** | **131.9x** |
-| `qxl.mobileshowcase` | `deploy` | 41.75 | **0.43** | **96.9x** |
-| `desk-ui` | `source` | 77.25 | **1.24** | **62.5x** |
-| `desk-ui` | `build` | 144.09 | **2.63** | **54.8x** |
-| `desk-ui` | `deploy` | 156.78 | **3.25** | **48.2x** |
+| `qxl.widgetbrowser` | `source` | 68.81 | **0.40** | **171.2x** |
+| `qxl.widgetbrowser` | `build` | 55.27 | **0.95** | **58.2x** |
+| `qxl.widgetbrowser` | `deploy` | 59.93 | **1.14** | **52.6x** |
+| `qxl.playground` | `source` | 85.57 | **0.80** | **106.8x** |
+| `qxl.playground` | `build` | 108.29 | **1.73** | **62.5x** |
+| `qxl.playground` | `deploy` | 106.27 | **2.15** | **49.4x** |
+| `qxl.mobileshowcase` | `source` | 53.84 | **0.30** | **178.2x** |
+| `qxl.mobileshowcase` | `build` | 57.59 | **0.73** | **79.1x** |
+| `qxl.mobileshowcase` | `deploy` | 57.60 | **0.77** | **75.0x** |
+| `desk-ui` | `source` | 123.14 | **3.01** | **40.9x** |
+| `desk-ui` | `build` | 182.22 | **5.20** | **35.1x** |
+| `desk-ui` | `deploy` | 188.89 | **7.21** | **26.2x** |
 
-**Geometric-mean speedups (4 projects)**: `source` **174.5x**, `build` **91.8x**, `deploy` **82.4x**.
+**Geometric-mean speedups (4 projects)**: `source` **107.4x**, `build` **56.4x**, `deploy` **47.5x**.
 
 ---
 

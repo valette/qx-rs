@@ -1,7 +1,7 @@
 {
   "name": "qx-rs",
   "version": "0.1.0",
-  "description": "Fast standalone Rust compiler for Qooxdoo 7.9.4 projects (compile, deploy, meta)",
+  "description": "Fast standalone Rust compiler for Qooxdoo 7 & 8 projects (compile, deploy, serve, meta)",
   "license": "MIT",
   "repository": {
     "type": "git",
